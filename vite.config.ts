@@ -4,10 +4,6 @@ import { defineConfig, lazyPlugins } from 'vite-plus'
 import vue from '@vitejs/plugin-vue'
 import vueDevTools from 'vite-plugin-vue-devtools'
 import tailwindcss from '@tailwindcss/vite'
-import Icons from 'unplugin-icons/vite'
-import Components from 'unplugin-vue-components/vite'
-import IconsResolver from 'unplugin-icons/resolver'
-import { FileSystemIconLoader } from 'unplugin-icons/loaders'
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -17,9 +13,10 @@ export default defineConfig({
   fmt: {
     semi: false,
     singleQuote: true,
+    ignorePatterns: ['old-repo/**', 'src-tauri/Cargo.toml', 'CHANGELOG.md'],
   },
   lint: {
-    plugins: ['eslint', 'typescript', 'unicorn', 'oxc', 'vue', 'vitest'],
+    plugins: ['typescript', 'unicorn', 'oxc', 'vue', 'vitest'],
     categories: {
       correctness: 'error',
     },
@@ -27,7 +24,7 @@ export default defineConfig({
       browser: true,
       builtin: true,
     },
-    ignorePatterns: ['**/dist/**', '**/dist-ssr/**', '**/coverage/**'],
+    ignorePatterns: ['**/dist/**', '**/dist-ssr/**', '**/coverage/**', 'old-repo/**'],
     rules: {
       'no-array-constructor': 'error',
       'typescript/ban-ts-comment': 'error',
@@ -100,30 +97,10 @@ export default defineConfig({
       },
     ],
   },
-  plugins: lazyPlugins(() => [
-    vue(),
-    vueDevTools(),
-    tailwindcss(),
-    Icons({
-      customCollections: {
-        app: FileSystemIconLoader('./src/assets/icons', (svg) =>
-          svg.replace(/^<svg /, '<svg fill="currentColor" '),
-        ),
-      },
-    }),
-
-    Components({
-      resolvers: [
-        IconsResolver({
-          prefix: 'Icon',
-          customCollections: ['app'],
-        }),
-      ],
-    }),
-  ]),
+  plugins: lazyPlugins(() => [vue(), vueDevTools(), tailwindcss()]),
   server: {
     watch: {
-      ignored: ['**/src-tauri/**'],
+      ignored: ['**/src-tauri/**', '**/old-repo/**'],
     },
   },
   resolve: {

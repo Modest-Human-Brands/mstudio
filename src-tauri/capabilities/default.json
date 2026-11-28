@@ -3,27 +3,5 @@
   "identifier": "default",
   "description": "enables the default permissions",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "process:default",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "bin/ffmpeg",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "bin/ffprobe",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    "shell:default",
-    "opener:default",
-    "fs:default",
-    "dialog:default"
-  ]
+  "permissions": ["core:default", "process:default"]
 }

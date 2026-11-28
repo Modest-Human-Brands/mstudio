@@ -1,3 +1,5 @@
 {
-  "extends": ["github>unjs/renovate-config"]
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>unjs/renovate-config"],
+  "baseBranchPatterns": ["develop"]
 }
