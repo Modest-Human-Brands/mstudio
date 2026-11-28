@@ -25,6 +25,9 @@ pub struct Drive {
     pub removable: bool,
     /// Bytes in use. Unknown for a drive that does not report it.
     pub used: Option<u64>,
+    /// The drive's own ID, which stays the same if its letter changes. Empty
+    /// for network drives.
+    pub volume: String,
 }
 
 #[cfg(not(windows))]
@@ -32,8 +35,23 @@ pub fn list() -> Vec<Drive> {
     Vec::new()
 }
 
+#[cfg(not(windows))]
+pub fn mounted() -> Vec<super::presence::Mounted> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn volume_of(_: &str) -> String {
+    String::new()
+}
+
+#[cfg(not(windows))]
+pub fn can_disconnect(_: &str) -> bool {
+    false
+}
+
 #[cfg(windows)]
-pub use windows::list;
+pub use windows::{can_disconnect, list, mounted, volume_of};
 
 #[cfg(windows)]
 mod windows {
@@ -45,7 +63,7 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         BusType1394, BusTypeMmc, BusTypeSd, BusTypeUsb, CreateFileW, FILE_SHARE_READ,
         FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
-        GetVolumeInformationW, OPEN_EXISTING,
+        GetVolumeInformationW, OPEN_EXISTING, QueryDosDeviceW,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -54,6 +72,7 @@ mod windows {
         StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
     };
 
+    use super::super::presence::{self, Mounted};
     use super::{Drive, Group};
 
     // Values returned by GetDriveTypeW.
@@ -70,8 +89,16 @@ mod windows {
         String::from_utf16_lossy(&buffer[..end])
     }
 
-    /// The volume's label and file system. None if no disk is inside the drive.
-    fn volume(root: &[u16]) -> Option<(String, String)> {
+    struct Volume {
+        label: String,
+        system: String,
+        /// Written when the drive was formatted. Empty if it has none.
+        id: String,
+    }
+
+    /// None if no disk is inside the drive.
+    fn volume(root: &[u16]) -> Option<Volume> {
+        let mut serial = 0u32;
         let mut label = [0u16; 261];
         let mut system = [0u16; 261];
         // SAFETY: `root` ends in zero and each buffer is passed with its length.
@@ -80,14 +107,83 @@ mod windows {
                 root.as_ptr(),
                 label.as_mut_ptr(),
                 label.len() as u32,
-                null_mut(),
+                &mut serial,
                 null_mut(),
                 null_mut(),
                 system.as_mut_ptr(),
                 system.len() as u32,
             )
         };
-        (ok != 0).then(|| (text(&label), text(&system)))
+        (ok != 0).then(|| Volume {
+            label: text(&label),
+            system: text(&system),
+            id: if serial == 0 {
+                String::new()
+            } else {
+                format!("{serial:08X}")
+            },
+        })
+    }
+
+    fn drive_type(root: &[u16]) -> u32 {
+        // SAFETY: `root` ends in zero.
+        unsafe { GetDriveTypeW(root.as_ptr()) }
+    }
+
+    fn letters() -> impl Iterator<Item = char> {
+        // SAFETY: takes no arguments and only returns a bit mask.
+        let mask = unsafe { GetLogicalDrives() };
+        ('A'..='Z')
+            .enumerate()
+            .filter(move |(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, letter)| letter)
+    }
+
+    /// Whether a letter is only a shortcut to a folder, as `subst` makes. It
+    /// reports the ID of the drive the folder is on, which is not its own.
+    fn is_alias(letter: char) -> bool {
+        let name = wide(&format!("{letter}:"));
+        let mut target = [0u16; 1024];
+        // SAFETY: `name` ends in zero and the buffer is passed with its length.
+        let length =
+            unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        length > 0 && text(&target).starts_with(r"\??\")
+    }
+
+    /// The ID of a connected local drive. Network drives are not asked, as one
+    /// that is out of reach can take a long time to answer.
+    fn local_volume(letter: char) -> Option<String> {
+        let root = wide(&format!(r"{letter}:\"));
+        if ![REMOVABLE, FIXED].contains(&drive_type(&root)) || is_alias(letter) {
+            return None;
+        }
+        volume(&root).map(|volume| volume.id)
+    }
+
+    /// The local drives connected now, each with its ID.
+    pub fn mounted() -> Vec<Mounted> {
+        letters()
+            .filter_map(|letter| local_volume(letter).map(|id| (letter, id)))
+            .collect()
+    }
+
+    /// The ID of the local drive a path is on, or an empty string.
+    pub fn volume_of(path: &str) -> String {
+        presence::letter(path)
+            .and_then(local_volume)
+            .unwrap_or_default()
+    }
+
+    /// True for network storage, cards and drives that are plugged in.
+    pub fn can_disconnect(path: &str) -> bool {
+        let Some(letter) = presence::letter(path) else {
+            return path.starts_with(r"\\");
+        };
+        match drive_type(&wide(&format!(r"{letter}:\"))) {
+            REMOVABLE | REMOTE => true,
+            FIXED => is_plugged_in(letter),
+            _ => false,
+        }
     }
 
     fn used_bytes(root: &[u16]) -> Option<u64> {
@@ -161,20 +257,13 @@ mod windows {
     }
 
     pub fn list() -> Vec<Drive> {
-        // SAFETY: takes no arguments and only returns a bit mask.
-        let mask = unsafe { GetLogicalDrives() };
-        ('A'..='Z')
-            .enumerate()
-            .filter(|(bit, _)| mask & (1 << bit) != 0)
-            .filter_map(|(_, letter)| describe(letter))
-            .collect()
+        letters().filter_map(describe).collect()
     }
 
     fn describe(letter: char) -> Option<Drive> {
         let root = format!(r"{letter}:\");
         let root_wide = wide(&root);
-        // SAFETY: `root_wide` ends in zero.
-        let kind = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        let kind = drive_type(&root_wide);
         if ![REMOVABLE, FIXED, REMOTE].contains(&kind) {
             return None;
         }
@@ -184,7 +273,9 @@ mod windows {
         if volume.is_none() && kind != REMOTE {
             return None;
         }
-        let (label, system) = volume.unwrap_or_default();
+        let (label, system, id) = volume.map_or_else(Default::default, |volume| {
+            (volume.label, volume.system, volume.id)
+        });
 
         let group = match kind {
             REMOTE => Group::Network,
@@ -213,6 +304,11 @@ mod windows {
             detail,
             removable,
             used: used_bytes(&root_wide),
+            volume: if group == Group::Network || is_alias(letter) {
+                String::new()
+            } else {
+                id
+            },
         })
     }
 
@@ -232,6 +328,12 @@ mod windows {
                 .expect("the system drive");
             assert!(drive.used.is_some());
             assert!(drive.name.ends_with(&format!("({system})")));
+            assert!(!drive.volume.is_empty());
+            let root = drive.root.to_string_lossy();
+            assert_eq!(volume_of(&root), drive.volume);
+            assert!(mounted().iter().any(|(_, id)| *id == drive.volume));
+            assert!(!can_disconnect(&root));
+            assert!(!is_alias(system.chars().next().unwrap()));
         }
     }
 }

@@ -6,11 +6,17 @@ mod db;
 mod drives;
 mod locations;
 mod media;
+mod prepare;
+mod presence;
 mod scan;
+mod shell;
 mod skip;
+mod streams;
 mod thumbnail;
+mod watch;
+mod workers;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,8 +25,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use db::{Index, MediaRow, Source};
+use db::{Index, MediaRow, Source, Target};
 use locations::Location;
+use watch::Which;
 
 const PROGRESS_EVENT: &str = "library://scan";
 /// While this file exists, scanning stays paused, even after a restart.
@@ -40,7 +47,10 @@ pub struct Library {
     /// Signalled when scanning is paused, resumed or stopped.
     changed: Condvar,
     /// Folders chosen in the picker and not yet confirmed.
-    picked: Mutex<Vec<PathBuf>>,
+    picked: Mutex<Vec<Target>>,
+    /// Sources that cannot be reached at the moment.
+    offline: Mutex<HashSet<i64>>,
+    preparing: Mutex<prepare::Preparing>,
     paused_marker: PathBuf,
     thumbnails: PathBuf,
 }
@@ -62,7 +72,35 @@ impl Library {
         }
     }
 
-    /// Drops a removed source from the queue, stopping it if it is being scanned.
+    /// Pausing also holds back thumbnails being made in the background.
+    fn wait_while_paused(&self) {
+        let queue = self.queue.lock().expect("scan queue lock");
+        drop(
+            self.changed
+                .wait_while(queue, |queue| queue.paused)
+                .expect("scan queue lock"),
+        );
+    }
+
+    /// True if the source is in the library and its own drive is connected.
+    fn is_reachable(&self, source_id: i64) -> bool {
+        let offline = self.offline.lock().expect("offline sources lock");
+        if offline.contains(&source_id) {
+            return false;
+        }
+        drop(offline);
+        let target = self
+            .index
+            .lock()
+            .expect("library index lock")
+            .source_target(source_id);
+        target
+            .ok()
+            .flatten()
+            .is_some_and(|target| is_on_its_drive(&target))
+    }
+
+    /// Drops a source from the queue, stopping it if it is being scanned.
     fn stop_scanning(&self, source_id: i64) {
         let mut queue = self.queue.lock().expect("scan queue lock");
         queue.waiting.retain(|waiting| *waiting != source_id);
@@ -73,14 +111,24 @@ impl Library {
     }
 }
 
+/// False if another drive now has the letter the folder was saved under.
+fn is_on_its_drive(target: &Target) -> bool {
+    target.volume.is_empty() || drives::volume_of(&target.path.to_string_lossy()) == target.volume
+}
+
 struct ScanControl<'a> {
     library: &'a Library,
     source_id: i64,
+    target: &'a Target,
 }
 
 impl scan::Control for ScanControl<'_> {
     fn is_paused(&self) -> bool {
         self.library.queue.lock().expect("scan queue lock").paused
+    }
+
+    fn is_present(&self) -> bool {
+        is_on_its_drive(self.target)
     }
 
     fn proceed(&self) -> bool {
@@ -114,6 +162,8 @@ pub struct Snapshot {
     /// Sources being scanned or waiting to be.
     scanning: Vec<i64>,
     paused: bool,
+    /// Thumbnails being made ahead of time.
+    preparing: Option<prepare::Progress>,
 }
 
 type Shared<'a> = State<'a, Arc<Library>>;
@@ -122,7 +172,7 @@ fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// Opens the saved index and resumes scans that did not finish.
+/// Opens the saved index and starts watching its sources.
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let data = app.path().app_data_dir()?;
     // tauri.conf.json lets the interface load images from this folder only.
@@ -131,12 +181,6 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&thumbnails)?;
 
     let index = Index::open(&data.join("library.db"))?;
-    let unfinished: Vec<i64> = index
-        .sources()?
-        .into_iter()
-        .filter(|source| !source.scanned)
-        .map(|source| source.id)
-        .collect();
     let paused_marker = data.join(PAUSED_MARKER);
     app.manage(Arc::new(Library {
         index: Mutex::new(index),
@@ -146,13 +190,29 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         }),
         changed: Condvar::new(),
         picked: Mutex::default(),
+        offline: Mutex::default(),
+        preparing: Mutex::default(),
         paused_marker,
         thumbnails,
     }));
-    for id in unfinished {
-        enqueue(app, id);
-    }
+    watch::start(app);
     Ok(())
+}
+
+/// After start-up: finishes interrupted scans and any missing thumbnails.
+fn resume(app: &AppHandle, library: &Library, which: Which) {
+    let sources = library.index.lock().expect("library index lock").sources();
+    for source in sources.unwrap_or_default() {
+        let network = presence::letter(&source.path).is_none() && source.volume.is_empty();
+        if network != (which == Which::Network) || !library.is_reachable(source.id) {
+            continue;
+        }
+        if source.scanned {
+            prepare::enqueue(app, source.id);
+        } else {
+            enqueue(app, source.id);
+        }
+    }
 }
 
 fn enqueue(app: &AppHandle, source_id: i64) {
@@ -186,20 +246,25 @@ fn run_queue(app: &AppHandle, library: &Library) {
                 }
             }
         };
-        let root = library
+        let target = library
             .index
             .lock()
             .expect("library index lock")
-            .source_path(source_id);
-        let Ok(Some(root)) = root else {
+            .source_target(source_id);
+        let Ok(Some(target)) = target else {
             continue;
         };
+        let root = target.path.clone();
 
         let mut found = 0;
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_nanos() as i64);
-        let control = ScanControl { library, source_id };
+        let control = ScanControl {
+            library,
+            source_id,
+            target: &target,
+        };
         let result = scan::scan_source(
             &library.index,
             source_id,
@@ -216,10 +281,20 @@ fn run_queue(app: &AppHandle, library: &Library) {
             Ok(outcome) => {
                 thumbnail::forget(&library.thumbnails, &outcome.removed);
                 emit(app, source_id, outcome.found, outcome.skipped, true, None);
+                if !outcome.cancelled {
+                    prepare::enqueue(app, source_id);
+                }
             }
             Err(error) => {
                 log::warn!("scan failed: {error}");
-                emit(app, source_id, found, 0, true, Some(error));
+                // A disconnected source is shown as offline, not as an error.
+                if let Err(error) = watch::check_and_rescan(app, library, Which::All) {
+                    log::warn!("could not check sources: {error}");
+                }
+                let offline = library.offline.lock().expect("offline sources lock");
+                let error = (!offline.contains(&source_id)).then_some(error);
+                drop(offline);
+                emit(app, source_id, found, 0, true, error);
             }
         }
     }
@@ -272,20 +347,37 @@ pub async fn library_snapshot(library: Shared<'_>) -> Result<Snapshot, String> {
             .collect();
         (scanning, queue.paused)
     };
+    let preparing = library
+        .preparing
+        .lock()
+        .expect("thumbnail queue lock")
+        .current;
+    let offline = library
+        .offline
+        .lock()
+        .expect("offline sources lock")
+        .clone();
     let index = library.index.lock().expect("library index lock");
+    let mut sources = index.sources().map_err(message)?;
+    for source in &mut sources {
+        source.online = !offline.contains(&source.id);
+    }
     Ok(Snapshot {
-        sources: index.sources().map_err(message)?,
+        sources,
         media: index.media().map_err(message)?,
         scanning,
         paused,
+        preparing,
     })
 }
 
 /// Every drive and chosen folder. Asking a drive about itself can be slow, so
 /// this runs off the interface's thread.
-async fn find_locations(library: &Arc<Library>) -> Result<Vec<Location>, String> {
-    let library = library.clone();
+async fn find_locations(app: &AppHandle, library: &Arc<Library>) -> Result<Vec<Location>, String> {
+    let (app, library) = (app.clone(), library.clone());
     tauri::async_runtime::spawn_blocking(move || {
+        // Sources must be matched to their drives before they are offered.
+        watch::check_and_rescan(&app, &library, Which::Local)?;
         let mut drives = drives::list();
         // A mapped network drive is saved by the share it points to, which is
         // also what the folder picker returns for it.
@@ -294,12 +386,20 @@ async fn find_locations(library: &Arc<Library>) -> Result<Vec<Location>, String>
                 drive.root = real;
             }
         }
-        let sources = library
+        let offline = library
+            .offline
+            .lock()
+            .expect("offline sources lock")
+            .clone();
+        let mut sources = library
             .index
             .lock()
             .expect("library index lock")
             .sources()
             .map_err(message)?;
+        for source in &mut sources {
+            source.online = !offline.contains(&source.id);
+        }
         let picked = library.picked.lock().expect("picked folders lock").clone();
         Ok(locations::assemble(drives, &sources, &picked))
     })
@@ -308,8 +408,11 @@ async fn find_locations(library: &Arc<Library>) -> Result<Vec<Location>, String>
 }
 
 #[tauri::command]
-pub async fn library_locations(library: Shared<'_>) -> Result<Vec<Location>, String> {
-    find_locations(library.inner()).await
+pub async fn library_locations(
+    app: AppHandle,
+    library: Shared<'_>,
+) -> Result<Vec<Location>, String> {
+    find_locations(&app, library.inner()).await
 }
 
 /// Lets the user pick a folder to offer in the picker. Nothing is scanned yet.
@@ -323,31 +426,41 @@ pub async fn library_pick_folder(
         return Ok(None);
     };
     let folder = real_path(&folder.into_path().map_err(message)?).map_err(message)?;
+    let path = folder.to_string_lossy().into_owned();
+    let target = Target {
+        volume: drives::volume_of(&path),
+        path: folder,
+        label: String::new(),
+    };
     let mut picked = library.picked.lock().expect("picked folders lock");
-    if !picked.contains(&folder) {
-        picked.push(folder.clone());
+    if !picked.contains(&target) {
+        picked.push(target);
     }
-    Ok(Some(folder.to_string_lossy().into_owned()))
+    Ok(Some(path))
 }
 
 /// Makes the library match the chosen locations and scans them. Locations left
 /// out are removed from the library; no files are changed.
 #[tauri::command]
 pub async fn library_scan(
-    paths: Vec<String>,
+    ids: Vec<String>,
     app: AppHandle,
     library: Shared<'_>,
 ) -> Result<(), String> {
-    let offered = find_locations(library.inner()).await?;
-    if let Some(unknown) = paths
+    let offered = find_locations(&app, library.inner()).await?;
+    let chosen = ids
         .iter()
-        .find(|path| !offered.iter().any(|location| location.path == **path))
-    {
-        return Err(format!(
-            "{unknown} is no longer available. Check that it is connected."
-        ));
-    }
-    let chosen: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        .map(|id| {
+            offered
+                .iter()
+                .find(|location| location.id == *id)
+                .map(Location::target)
+                .ok_or_else(|| {
+                    let path = id.split_once('|').map_or(id.as_str(), |(_, path)| path);
+                    format!("{path} is no longer available. Check that it is connected.")
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let scope = library
         .index
         .lock()
@@ -364,6 +477,51 @@ pub async fn library_scan(
         enqueue(&app, id);
     }
     Ok(())
+}
+
+/// Scans one source again, or all of them. Offline sources are left as they
+/// are; they are scanned when they come back.
+#[tauri::command]
+pub async fn library_rescan(
+    id: Option<i64>,
+    app: AppHandle,
+    library: Shared<'_>,
+) -> Result<(), String> {
+    check_sources(&app, library.inner()).await?;
+    let sources = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .sources()
+        .map_err(message)?;
+    library.set_paused(false);
+    for source in sources {
+        if id.is_none_or(|id| id == source.id) && library.is_reachable(source.id) {
+            library
+                .index
+                .lock()
+                .expect("library index lock")
+                .mark_unscanned(source.id)
+                .map_err(message)?;
+            enqueue(&app, source.id);
+        }
+    }
+    Ok(())
+}
+
+async fn check_sources(app: &AppHandle, library: &Arc<Library>) -> Result<(), String> {
+    let (app, library) = (app.clone(), library.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        watch::check_and_rescan(&app, &library, Which::All)
+    })
+    .await
+    .map_err(message)?
+}
+
+/// Looks again for offline sources.
+#[tauri::command]
+pub async fn library_check_sources(app: AppHandle, library: Shared<'_>) -> Result<(), String> {
+    check_sources(&app, library.inner()).await
 }
 
 #[tauri::command]
@@ -387,7 +545,7 @@ pub async fn library_remove_source(id: i64, library: Shared<'_>) -> Result<(), S
 }
 
 /// The cached thumbnail's path, creating it if needed. None means the file has
-/// no thumbnail yet: videos, cloud-only files and formats we cannot decode.
+/// no thumbnail: cloud-only files and those that cannot be decoded.
 #[tauri::command]
 pub async fn library_thumbnail(id: i64, library: Shared<'_>) -> Result<Option<PathBuf>, String> {
     let record = library
@@ -399,9 +557,6 @@ pub async fn library_thumbnail(id: i64, library: Shared<'_>) -> Result<Option<Pa
     let Some(record) = record else {
         return Ok(None);
     };
-    if record.kind != media::Kind::Photo {
-        return Ok(None);
-    }
     let target = thumbnail::cache_path(&library.thumbnails, id, record.size, record.modified);
     if target.exists() {
         return Ok(Some(target));
@@ -409,11 +564,36 @@ pub async fn library_thumbnail(id: i64, library: Shared<'_>) -> Result<Option<Pa
     if record.cloud {
         return Ok(None);
     }
-    tauri::async_runtime::spawn_blocking(move || match thumbnail::create(&record.path, &target) {
-        Ok(()) => Some(target),
-        Err(error) => {
-            log::info!("no thumbnail for {}: {error}", record.path.display());
-            None
+    // Another drive may hold a different file at the same path.
+    let source = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .file_source(id)
+        .map_err(message)?;
+    if !source.is_some_and(|source| library.is_reachable(source)) {
+        return Ok(None);
+    }
+    let preview = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .preview(id)
+        .map_err(message)?;
+    if preview.is_none() && record.kind == media::Kind::Audio {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let created = match &preview {
+            Some(parts) => thumbnail::create_stream(parts, &target),
+            None => thumbnail::create(&record.path, record.kind, &target),
+        };
+        match created {
+            Ok(()) => Some(target),
+            Err(error) => {
+                log::info!("no thumbnail for {}: {error}", record.path.display());
+                None
+            }
         }
     })
     .await

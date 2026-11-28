@@ -1,18 +1,39 @@
+import { filesize } from 'filesize'
+import { basename } from 'pathe'
+
+import type { Source } from './api'
+
+/** A drive's name, or the last part of a folder's path. */
+export const sourceName = ({ label, path }: Pick<Source, 'label' | 'path'>) =>
+  label || basename(path) || path
+
 const count = new Intl.NumberFormat('en-US')
 
 export const formatCount = (value: number) => count.format(value)
 
 /** Uses 1024-based units, as Windows does. */
 export function formatBytes(bytes: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let value = bytes
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit++
-  }
-  const digits = unit === 0 || value >= 10 ? 0 : 1
-  return `${value.toFixed(digits)} ${units[unit]}`
+  // One decimal below ten, as in "1.5 KB", and none above.
+  const round = (value: number) => (value < 10 ? 1 : 0)
+  const parts = filesize(bytes, { standard: 'jedec', output: 'object' })
+  return filesize(bytes, {
+    standard: 'jedec',
+    round: round(Number(parts.value)),
+    pad: parts.exponent > 0,
+  })
+}
+
+const clock = new Intl.DurationFormat('en-US', { style: 'digital', hoursDisplay: 'auto' })
+
+/** As on a video player: "0:42" or "1:02:03". */
+export function formatDuration(milliseconds: number) {
+  const total = Math.round(milliseconds / 1000)
+  const text = clock.format({
+    hours: Math.floor(total / 3600),
+    minutes: Math.floor(total / 60) % 60,
+    seconds: total % 60,
+  })
+  return text.startsWith('0') ? text.slice(1) : text
 }
 
 /** The shorter side, as in "2160p". */

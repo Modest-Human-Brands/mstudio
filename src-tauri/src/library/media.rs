@@ -4,15 +4,21 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use chrono::NaiveDate;
 use exif::{In, Tag, Value};
 use image::ImageReader;
 use serde::Serialize;
+
+use super::{shell, streams};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Photo,
     Video,
+    Audio,
+    /// A stream's playlist or segment. Shown only as part of a stream.
+    Part,
 }
 
 impl Kind {
@@ -23,7 +29,8 @@ impl Kind {
                 Some(Self::Photo)
             }
             "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" => Some(Self::Video),
-            _ => None,
+            "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" => Some(Self::Audio),
+            other => streams::EXTENSIONS.contains(&other).then_some(Self::Part),
         }
     }
 
@@ -31,11 +38,18 @@ impl Kind {
         match self {
             Self::Photo => 0,
             Self::Video => 1,
+            Self::Audio => 2,
+            Self::Part => 3,
         }
     }
 
     pub fn from_db(value: i64) -> Self {
-        if value == 1 { Self::Video } else { Self::Photo }
+        match value {
+            1 => Self::Video,
+            2 => Self::Audio,
+            3 => Self::Part,
+            _ => Self::Photo,
+        }
     }
 }
 
@@ -44,6 +58,10 @@ pub struct Header {
     /// Size as displayed, after applying the camera's rotation.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// A segment that cannot be played on its own.
+    pub piece: bool,
+    /// The length of a video or sound in milliseconds.
+    pub duration: Option<i64>,
     /// When the photo was taken, in milliseconds. EXIF has no time zone, so
     /// the camera's clock time is used as if it were UTC.
     pub taken: Option<i64>,
@@ -84,34 +102,65 @@ pub fn read_exif(path: &Path) -> Exif {
 
 fn parse_exif_date(text: &[u8]) -> Option<i64> {
     let date = exif::DateTime::from_ascii(text).ok()?;
-    if date.year == 0 || !(1..=12).contains(&date.month) || !(1..=31).contains(&date.day) {
+    // Cameras write zeros when their clock was never set.
+    if date.year == 0 {
         return None;
     }
-    // Days since 1970-01-01, using Howard Hinnant's civil calendar algorithm.
-    let year = i64::from(date.year) - i64::from(date.month <= 2);
-    let month = i64::from(date.month);
-    let era = year.div_euclid(400);
-    let year_of_era = year.rem_euclid(400);
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + i64::from(date.day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400
-        + i64::from(date.hour) * 3_600
-        + i64::from(date.minute) * 60
-        + i64::from(date.second);
-    Some(seconds * 1_000)
+    let date = NaiveDate::from_ymd_opt(date.year.into(), date.month.into(), date.day.into())?
+        .and_hms_opt(date.hour.into(), date.minute.into(), date.second.into())?;
+    Some(date.and_utc().timestamp_millis())
 }
 
-/// Reads only the start of a photo. Videos and unsupported formats return nothing.
+/// True for photos only Windows' own codecs can open.
+pub fn is_heic(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif")
+    })
+}
+
+/// Reads details without decoding the picture. Unsupported files return nothing.
 pub fn read_header(path: &Path, kind: Kind) -> Header {
-    if kind != Kind::Photo {
+    // Pieces are often tiny and cannot be read alone.
+    if kind != Kind::Photo && streams::is_piece(path) {
+        return Header {
+            piece: true,
+            ..Header::default()
+        };
+    }
+    if kind == Kind::Part {
         return Header::default();
     }
+    if kind == Kind::Audio {
+        return Header {
+            duration: shell::details(path, true).duration,
+            ..Header::default()
+        };
+    }
+    if kind == Kind::Video {
+        let found = shell::details(path, true);
+        let (width, height) = if found.rotation % 180 == 90 {
+            (found.height, found.width)
+        } else {
+            (found.width, found.height)
+        };
+        return Header {
+            width,
+            height,
+            duration: found.duration,
+            taken: found.recorded,
+            piece: false,
+        };
+    }
     let exif = read_exif(path);
-    let size = ImageReader::open(path)
-        .and_then(ImageReader::with_guessed_format)
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok());
+    let size = if is_heic(path) {
+        let found = shell::details(path, false);
+        found.width.zip(found.height)
+    } else {
+        ImageReader::open(path)
+            .and_then(ImageReader::with_guessed_format)
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+    };
     let (width, height) = match size {
         Some((width, height)) if exif.orientation >= 5 => (Some(height), Some(width)),
         Some((width, height)) => (Some(width), Some(height)),
@@ -120,7 +169,9 @@ pub fn read_header(path: &Path, kind: Kind) -> Header {
     Header {
         width,
         height,
+        duration: None,
         taken: exif.taken,
+        piece: false,
     }
 }
 
@@ -133,6 +184,8 @@ mod tests {
         assert_eq!(Kind::from_path(Path::new("a.JPG")), Some(Kind::Photo));
         assert_eq!(Kind::from_path(Path::new("a.heic")), Some(Kind::Photo));
         assert_eq!(Kind::from_path(Path::new("a.MoV")), Some(Kind::Video));
+        assert_eq!(Kind::from_path(Path::new("a.Opus")), Some(Kind::Audio));
+        assert_eq!(Kind::from_path(Path::new("a.m3u8")), Some(Kind::Part));
         assert_eq!(Kind::from_path(Path::new("a.arw")), None);
         assert_eq!(Kind::from_path(Path::new("jpg")), None);
     }

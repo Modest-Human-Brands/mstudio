@@ -1,15 +1,32 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 import EmptyLibrary from '@/components/EmptyLibrary.vue'
 import LibrarySidebar from '@/components/LibrarySidebar.vue'
+import LibraryTotals from '@/components/LibraryTotals.vue'
 import MediaGrid from '@/components/MediaGrid.vue'
 import ScopePicker from '@/components/ScopePicker.vue'
-import { formatBytes, formatCount } from '@/library/format'
+import { formatCount, sourceName } from '@/library/format'
 import { useLibraryStore } from '@/stores/library'
 
 const library = useLibraryStore()
 onMounted(() => library.start())
+
+const offlineMessage = computed(() => {
+  const [first, ...rest] = library.offline
+  if (!first) return null
+  const what = rest.length ? `${rest.length + 1} sources are` : `${sourceName(first)} is`
+  const items = library.unavailable === 1 ? 'item is' : 'items are'
+  return `${what} offline · ${formatCount(library.unavailable)} ${items} unavailable`
+})
+
+const retrying = ref(false)
+
+async function retry() {
+  retrying.value = true
+  await library.checkSources()
+  retrying.value = false
+}
 </script>
 
 <template>
@@ -50,6 +67,43 @@ onMounted(() => library.start())
         </button>
       </div>
       <div
+        v-else-if="library.preparing && library.preparingSource"
+        class="mx-3 mt-3 flex items-center gap-3 rounded-lg border border-line py-1.5 pr-1.5 pl-4"
+      >
+        <p class="flex min-w-0 grow gap-1 whitespace-nowrap">
+          <span class="truncate">
+            {{ library.paused ? 'Thumbnails paused ·' : 'Preparing thumbnails for' }}
+            {{ sourceName(library.preparingSource) }}
+          </span>
+          <span class="shrink-0">
+            · {{ formatCount(library.preparing.done) }} of
+            {{ formatCount(library.preparing.total) }}
+          </span>
+        </p>
+        <button
+          type="button"
+          class="shrink-0 cursor-pointer rounded-lg px-4 py-1.5 font-medium hover:bg-field"
+          @click="library.setPaused(!library.paused)"
+        >
+          {{ library.paused ? 'Resume' : 'Pause' }}
+        </button>
+      </div>
+      <div
+        v-if="offlineMessage"
+        class="mx-3 mt-3 flex items-center gap-3 rounded-lg border border-error py-1.5 pr-1.5 pl-4"
+      >
+        <span class="size-2 shrink-0 rounded-full bg-error" />
+        <p class="min-w-0 grow truncate font-medium text-title">{{ offlineMessage }}</p>
+        <button
+          type="button"
+          class="shrink-0 cursor-pointer rounded-lg bg-raised px-4 py-1.5 font-medium text-title hover:bg-field disabled:cursor-default"
+          :disabled="retrying"
+          @click="retry"
+        >
+          {{ retrying ? 'Checking…' : 'Retry' }}
+        </button>
+      </div>
+      <div
         v-if="library.notice"
         role="alert"
         class="mx-3 mt-3 flex items-center gap-3 rounded-lg border border-error px-4 py-2"
@@ -69,18 +123,14 @@ onMounted(() => library.start())
         v-else-if="library.loaded && !library.media.length"
         class="flex grow items-center justify-center text-muted"
       >
-        <template v-if="!library.activeSource">No photos or videos found.</template>
+        <template v-if="!library.activeSource">No media found.</template>
         <template v-else-if="library.paused">Scanning is paused.</template>
-        <template v-else>Looking for photos and videos…</template>
+        <template v-else>Looking for media…</template>
       </p>
       <MediaGrid v-else class="min-h-0 grow" />
 
       <footer class="flex h-9 shrink-0 items-center px-4 text-xs text-muted">
-        <span v-if="library.media.length">
-          {{ formatCount(library.media.length) }}
-          {{ library.media.length === 1 ? 'item' : 'items' }} ·
-          {{ formatBytes(library.totalBytes) }}
-        </span>
+        <LibraryTotals v-if="library.media.length" />
         <span v-else-if="library.loaded">No media yet</span>
       </footer>
     </main>

@@ -48,6 +48,7 @@ watch(
         :media="media"
         :thumb-height="box.thumbHeight"
         :thumbnail="library.thumbnails.get(thumbnailKey(media))"
+        :offline="library.offlineIds.has(media.source)"
         class="absolute"
         :style="{ left: `${box.left}px`, top: `${box.top}px`, width: `${box.width}px` }"
       />

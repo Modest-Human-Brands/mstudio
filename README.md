@@ -9,9 +9,17 @@ Desktop media studio to organize, process and capture media. Built with Tauri 2,
 
 MStudio is being rebuilt, and features return in small releases; see [TODO.md](TODO.md).
 
-So far you can add folders and browse their photos in a grid. The library is saved between launches. Videos and HEIC photos are listed without thumbnails. Scanning only reads your files: nothing is moved, changed or deleted.
+So far you can choose what to scan and browse its photos and videos in one grid. The library is saved between launches.
 
-Hidden and system folders and folder links are skipped. Online-only cloud files are listed but not downloaded.
+- **Choosing what to scan:** internal drives, external drives and cards, mapped network drives, and any folder you add. On the first run, internal drives are ticked. Nothing is scanned until you confirm.
+- **Network storage:** a NAS or Samba share works through Windows. Map it as a drive, or use **+ Add folder** and enter its address, such as `\\server\share`. If it needs a password, connect to it in File Explorer first. MStudio cannot yet find or sign in to network devices itself, and SFTP is not supported yet.
+- **Scanning:** it can be paused and resumed, even after a restart. Rescan one source or all of them. Only new and changed files are read again.
+- **Offline drives:** a disconnected drive's items stay in the grid, marked **Offline**. When it comes back, it is rescanned. Each local drive is recognised by its own ID, even under another letter.
+- **Thumbnails:** photos and videos, with each video's length and resolution. For cards, USB drives and network storage they are made in the background, so they still show while the drive is away.
+
+Scanning only reads your files: nothing is moved, changed or deleted. Hidden, system and app folders, folder links, game libraries and code projects are skipped, unless you add such a folder directly. Online-only cloud files are listed but not downloaded.
+
+Videos and HEIC photos are read with the codecs Windows has installed, so they need Windows. HEIC needs Microsoft's HEIF Image Extensions and HEVC Video Extensions. A file Windows cannot read is listed without a thumbnail. Camera RAW files are not listed.
 
 The previous app (live streaming, bulk watermarking and USB token signing) is in the Git history at tag `v0.4.6`.
 
@@ -72,6 +80,8 @@ Android is not set up yet.
 | `.github/`   | CI and release workflows       |
 
 Run the Rust tests with `cargo test` inside `src-tauri/`, after one `bun run build`.
+
+One test reads a real video and HEIC photo, so it is skipped unless you run it. Set `MSTUDIO_VIDEO` to a 2-second 640×360 video and `MSTUDIO_HEIC` to an 800×600 HEIC photo, using full Windows paths, then run `cargo test -- --ignored`.
 
 The library index is `library.db` in the app data folder; thumbnails are cached in the app cache folder. The interface can load files only from that thumbnail folder.
 

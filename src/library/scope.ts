@@ -6,13 +6,13 @@ export type Ticked = ReadonlySet<string>
 
 /** The ticked location whose scan already includes this one. */
 export const includedIn = (location: Location, ticked: Ticked) =>
-  location.inside.find((path) => ticked.has(path))
+  location.inside.find((id) => ticked.has(id))
 
 export const canTick = (location: Location) => location.available || location.added
 
 export function summary(locations: Location[], ticked: Ticked) {
   const chosen = locations.filter(
-    (location) => ticked.has(location.path) && !includedIn(location, ticked),
+    (location) => ticked.has(location.id) && !includedIn(location, ticked),
   )
   const count = `${chosen.length} ${chosen.length === 1 ? 'location' : 'locations'} selected`
   const bytes = chosen.reduce((sum, location) => sum + (location.used ?? 0), 0)
@@ -25,7 +25,7 @@ export function summary(locations: Location[], ticked: Ticked) {
 /** Library sources that confirming these ticks would remove. */
 export const removals = (locations: Location[], ticked: Ticked) =>
   locations.filter(
-    (location) => location.added && !ticked.has(location.path) && !includedIn(location, ticked),
+    (location) => location.added && !ticked.has(location.id) && !includedIn(location, ticked),
   )
 
 export const startsTicked = (location: Location, firstRun: boolean) =>

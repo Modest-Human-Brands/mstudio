@@ -1,3 +1,5 @@
+import type { Media } from './api'
+
 export const GAP = 16
 export const PADDING_X = 12
 export const PADDING_Y = 16
@@ -22,12 +24,12 @@ export interface Layout {
 interface Sized {
   width: number | null
   height: number | null
-  kind: 'photo' | 'video'
+  kind: Media['kind']
 }
 
 /** Height divided by width, limited so panoramas and tall images stay usable. */
 export function aspect({ width, height, kind }: Sized) {
-  const fallback = kind === 'video' ? 9 / 16 : 3 / 4
+  const fallback = kind === 'photo' ? 3 / 4 : 9 / 16
   const value = width && height ? height / width : fallback
   return Math.min(1.5, Math.max(0.5, value))
 }

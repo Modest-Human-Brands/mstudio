@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef, useTemplateRef } from 'vue'
+import { computed, onMounted, ref, shallowRef, useTemplateRef } from 'vue'
+import { onKeyStroke, useEventListener } from '@vueuse/core'
 
 import * as api from '@/library/api'
 import { formatBytes } from '@/library/format'
@@ -26,14 +27,14 @@ async function load() {
     const found = await api.getLocations()
     if (request !== latest) return
     for (const location of found) {
-      if (seen.has(location.path)) continue
-      seen.add(location.path)
-      if (startsTicked(location, props.mode === 'first')) ticked.value.add(location.path)
+      if (seen.has(location.id)) continue
+      seen.add(location.id)
+      if (startsTicked(location, props.mode === 'first')) ticked.value.add(location.id)
     }
     // A drive that was unplugged is no longer ticked.
-    const offered = new Set(found.map((location) => location.path))
-    for (const path of ticked.value) if (!offered.has(path)) ticked.value.delete(path)
-    for (const path of seen) if (!offered.has(path)) seen.delete(path)
+    const offered = new Set(found.map((location) => location.id))
+    for (const id of ticked.value) if (!offered.has(id)) ticked.value.delete(id)
+    for (const id of seen) if (!offered.has(id)) seen.delete(id)
     locations.value = found
   } catch (reason) {
     error.value = String(reason)
@@ -73,12 +74,12 @@ function icon(location: api.Location) {
 function detail(location: api.Location) {
   const parent = includedIn(location, ticked.value)
   if (!parent) return location.detail
-  const name = locations.value?.find((other) => other.path === parent)?.name ?? parent
+  const name = locations.value?.find((other) => other.id === parent)?.name
   return `${location.detail} · included in ${name}`
 }
 
-function toggle(path: string) {
-  if (!ticked.value.delete(path)) ticked.value.add(path)
+function toggle(id: string) {
+  if (!ticked.value.delete(id)) ticked.value.add(id)
 }
 
 async function addFolder() {
@@ -87,7 +88,8 @@ async function addFolder() {
     const path = await api.pickFolder()
     if (path === null) return
     await load()
-    ticked.value.add(path)
+    const added = locations.value?.find((other) => other.path === path && other.available)
+    if (added) ticked.value.add(added.id)
   } catch (reason) {
     error.value = String(reason)
   }
@@ -108,21 +110,16 @@ async function confirm() {
 
 const root = useTemplateRef('root')
 
-function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && props.mode === 'edit') emit('cancel')
-}
+onKeyStroke('Escape', () => {
+  if (props.mode === 'edit') emit('cancel')
+})
+
+// Picks up a card or drive connected while the user was elsewhere.
+useEventListener(window, 'focus', load)
 
 onMounted(() => {
   root.value?.focus()
-  window.addEventListener('keydown', onKey)
-  // Picks up a card or drive connected while the user was elsewhere.
-  window.addEventListener('focus', load)
   return load()
-})
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKey)
-  window.removeEventListener('focus', load)
 })
 
 const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-default'
@@ -145,10 +142,10 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
 
           <label
             v-for="location in group.rows"
-            :key="location.path"
+            :key="location.id"
             class="flex h-12 shrink-0 cursor-pointer items-center gap-3 rounded-lg border px-3 has-disabled:cursor-default has-disabled:opacity-60 has-focus-visible:outline-2 has-focus-visible:outline-accent"
             :class="
-              ticked.has(location.path)
+              ticked.has(location.id)
                 ? 'border-accent bg-accent/25'
                 : 'border-transparent hover:bg-field'
             "
@@ -157,19 +154,17 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
             <input
               type="checkbox"
               class="sr-only"
-              :checked="ticked.has(location.path)"
+              :checked="ticked.has(location.id)"
               :disabled="!canTick(location)"
-              @change="toggle(location.path)"
+              @change="toggle(location.id)"
             />
             <span
               class="flex size-5 shrink-0 items-center justify-center rounded-md border"
-              :class="
-                ticked.has(location.path) ? 'border-accent bg-accent' : 'border-line bg-field'
-              "
+              :class="ticked.has(location.id) ? 'border-accent bg-accent' : 'border-line bg-field'"
               aria-hidden="true"
             >
               <svg
-                v-if="ticked.has(location.path)"
+                v-if="ticked.has(location.id)"
                 viewBox="0 0 14 14"
                 class="size-3.5"
                 fill="none"

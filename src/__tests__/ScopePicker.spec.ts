@@ -7,6 +7,7 @@ import ScopePicker from '../components/ScopePicker.vue'
 import type { Location } from '../library/api'
 
 const location = (path: string, rest: Partial<Location> = {}): Location => ({
+  id: `id:${path}`,
   path,
   name: path,
   group: 'internal',
@@ -35,7 +36,7 @@ async function render(mode: 'first' | 'edit', locations: Location[], fail?: stri
           group: 'folder',
           detail: 'Chosen folder',
           used: null,
-          inside: ['C:\\'],
+          inside: ['id:C:\\'],
         })
         return picked.path
       }
@@ -44,7 +45,7 @@ async function render(mode: 'first' | 'edit', locations: Location[], fail?: stri
         scans.push(args)
       }
       if (command === 'library_snapshot') {
-        return { sources: [], media: [], scanning: [], paused: false }
+        return { sources: [], media: [], scanning: [], paused: false, preparing: null }
       }
       return null
     },
@@ -89,7 +90,7 @@ describe('ScopePicker', () => {
 
     await click('Start scan')
 
-    expect(scans).toEqual([{ paths: ['C:\\'] }])
+    expect(scans).toEqual([{ ids: ['id:C:\\'] }])
   })
 
   it('cannot start with nothing ticked', async () => {
@@ -122,7 +123,7 @@ describe('ScopePicker', () => {
 
     expect(wrapper.text()).toContain('Will be removed from the library: F:\\')
     await click('Save and rescan')
-    expect(scans).toEqual([{ paths: [] }])
+    expect(scans).toEqual([{ ids: [] }])
   })
 
   it('stays open and shows why a scan could not start', async () => {

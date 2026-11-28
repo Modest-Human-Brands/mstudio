@@ -18,6 +18,8 @@ pub fn run() {
             library::library_pick_folder,
             library::library_scan,
             library::library_set_paused,
+            library::library_rescan,
+            library::library_check_sources,
             library::library_remove_source,
             library::library_thumbnail,
         ])

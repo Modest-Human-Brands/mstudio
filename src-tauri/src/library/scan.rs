@@ -5,13 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, UNIX_EPOCH};
 
+use rayon::prelude::*;
 use walkdir::{DirEntry, WalkDir};
 
 use super::db::{FileRecord, Index};
 use super::media::{self, Header, Kind};
 use super::skip::{self, attributes};
+use super::streams;
+use super::workers::POOL;
 
-const BATCH: usize = 200;
+const BATCH: usize = 64;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -27,6 +30,11 @@ pub struct Outcome {
 pub trait Control {
     fn is_paused(&self) -> bool {
         false
+    }
+
+    /// False once the source's drive is no longer the one being scanned.
+    fn is_present(&self) -> bool {
+        true
     }
 
     /// Waits while the scan is paused. Returns false if it must stop.
@@ -55,20 +63,63 @@ fn modified_millis(metadata: &Metadata) -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-/// Saves a batch, unless the source has been removed in the meantime.
+/// Reads the new files' details and saves them, unless the source has been
+/// removed in the meantime.
 fn save(
     index: &Mutex<Index>,
     source_id: i64,
-    batch: &mut Vec<(FileRecord, Header)>,
+    batch: &mut Vec<FileRecord>,
     scan: i64,
 ) -> rusqlite::Result<bool> {
+    let files: Vec<(FileRecord, Header)> = POOL.install(|| {
+        std::mem::take(batch)
+            .into_par_iter()
+            .map(|file| {
+                // Reading an online-only file would download it.
+                let header = if file.cloud {
+                    Header::default()
+                } else {
+                    media::read_header(&file.path, file.kind)
+                };
+                (file, header)
+            })
+            .collect()
+    });
     let mut index = index.lock().expect("library index lock");
     if index.source_path(source_id)?.is_none() {
         return Ok(false);
     }
-    index.upsert_files(source_id, batch, scan)?;
-    batch.clear();
+    index.upsert_files(source_id, &files, scan)?;
     Ok(true)
+}
+
+/// A playlist larger than this is not read.
+const LARGEST_PLAYLIST: u64 = 8 * 1024 * 1024;
+
+fn read_playlist(path: &Path) -> Option<String> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > LARGEST_PLAYLIST {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// Gathers each adaptive stream's files into one item. The index is not locked
+/// while playlists are read.
+fn group_streams(index: &Mutex<Index>, source_id: i64) -> rusqlite::Result<()> {
+    let candidates = index
+        .lock()
+        .expect("library index lock")
+        .stream_candidates(source_id)?;
+    let groups = streams::group(&candidates, read_playlist);
+    index
+        .lock()
+        .expect("library index lock")
+        .set_streams(source_id, &groups)
+}
+
+fn gone(root: &Path) -> String {
+    format!("{} was disconnected during the scan.", root.display())
 }
 
 /// Scans one source. `scan` must differ from every earlier scan of this source.
@@ -80,13 +131,16 @@ pub fn scan_source(
     control: &impl Control,
     mut progress: impl FnMut(u64),
 ) -> Result<Outcome, String> {
+    if !control.is_present() {
+        return Err(gone(root));
+    }
     // If the folder itself cannot be read, keep everything already indexed.
     std::fs::read_dir(root).map_err(|error| format!("Cannot read {}: {error}", root.display()))?;
 
     let database = |error: rusqlite::Error| format!("Library database error: {error}");
     let mut outcome = Outcome::default();
     let mut unreadable: Vec<PathBuf> = Vec::new();
-    let mut batch: Vec<(FileRecord, Header)> = Vec::new();
+    let mut batch: Vec<FileRecord> = Vec::new();
     let mut saved_at = Instant::now();
 
     let walker = WalkDir::new(root).follow_links(false).into_iter();
@@ -141,15 +195,14 @@ pub fn scan_source(
             .touch_unchanged(source_id, &file, scan)
             .map_err(database)?;
         if !unchanged {
-            let header = if file.cloud {
-                Header::default()
-            } else {
-                media::read_header(&file.path, kind)
-            };
-            batch.push((file, header));
+            batch.push(file);
         }
 
         if batch.len() >= BATCH || saved_at.elapsed().as_millis() >= 750 {
+            // Another card may have been put in the same drive.
+            if !control.is_present() {
+                return Err(gone(root));
+            }
             if !save(index, source_id, &mut batch, scan).map_err(database)? {
                 outcome.cancelled = true;
                 return Ok(outcome);
@@ -165,11 +218,15 @@ pub fn scan_source(
     }
     // The drive may have been disconnected part way through.
     std::fs::read_dir(root).map_err(|error| format!("Cannot read {}: {error}", root.display()))?;
+    if !control.is_present() {
+        return Err(gone(root));
+    }
     outcome.removed = index
         .lock()
         .expect("library index lock")
         .finish_scan(source_id, scan, &unreadable)
         .map_err(database)?;
+    group_streams(index, source_id).map_err(database)?;
     progress(outcome.found);
     Ok(outcome)
 }
@@ -247,6 +304,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_is_listed_once_with_the_size_of_all_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\na.m4s\n#EXTINF:4,\nb.m4s\n";
+        write(dir.path(), "show/a.m4s");
+        write(dir.path(), "show/b.m4s");
+        write(dir.path(), "notes/types.ts");
+        fs::write(dir.path().join("show/index.m3u8"), playlist).unwrap();
+        fs::write(dir.path().join("big.mp3"), vec![0u8; 5000]).unwrap();
+        let (index, id) = setup(dir.path());
+
+        run(&index, id, dir.path(), 1);
+        // Grouping again must give the same result.
+        run(&index, id, dir.path(), 2);
+
+        let index = index.lock().unwrap();
+        let media = index.media().unwrap();
+        let listed: Vec<(&str, &str, i64, i64)> = media
+            .iter()
+            .map(|m| (m.name.as_str(), m.kind, m.size, m.files))
+            .collect();
+        let size = playlist.len() as i64 + 8;
+        assert_eq!(
+            listed,
+            [("big.mp3", "audio", 5000, 1), ("show", "stream", size, 3)]
+        );
+        assert_eq!(index.sources().unwrap()[0].count, 2);
+    }
+
+    #[test]
     fn a_missing_source_keeps_its_saved_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("card");
@@ -306,6 +392,29 @@ mod tests {
             assert_eq!(outcome.cancelled, !resume);
             assert_eq!(names(&index).len(), if resume { 2 } else { 0 });
         }
+    }
+
+    /// The drive's letter now belongs to another drive.
+    struct Swapped;
+
+    impl Control for Swapped {
+        fn is_present(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn another_drive_at_the_same_place_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg");
+        let (index, id) = setup(dir.path());
+        run(&index, id, dir.path(), 1);
+        fs::remove_file(dir.path().join("a.jpg")).unwrap();
+        write(dir.path(), "other.jpg");
+
+        assert!(scan_source(&index, id, dir.path(), 2, &Swapped, |_| {}).is_err());
+
+        assert_eq!(names(&index), ["a.jpg"]);
     }
 
     #[test]

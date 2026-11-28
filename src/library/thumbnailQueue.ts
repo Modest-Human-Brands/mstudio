@@ -1,3 +1,5 @@
+import PQueue from 'p-queue'
+
 interface Item {
   id: number
   version: number
@@ -14,33 +16,27 @@ export function createThumbnailQueue(
   results: Map<string, string | null>,
   concurrency = 4,
 ) {
-  let waiting: Item[] = []
+  const queue = new PQueue({ concurrency })
   const active = new Set<string>()
-
-  function next() {
-    while (active.size < concurrency) {
-      const item = waiting.shift()
-      if (!item) return
-      const key = thumbnailKey(item)
-      active.add(key)
-      void load(item.id)
-        .catch(() => null)
-        .then((url) => results.set(key, url))
-        .finally(() => {
-          active.delete(key)
-          next()
-        })
-    }
-  }
 
   return {
     /** Replaces the waiting list. Earlier items load first. */
     want(items: Item[]) {
-      waiting = items.filter((item) => {
+      queue.clear()
+      for (const item of items) {
         const key = thumbnailKey(item)
-        return !results.has(key) && !active.has(key)
-      })
-      next()
+        if (results.has(key) || active.has(key)) continue
+        void queue.add(async () => {
+          // The same item may have been listed twice.
+          if (results.has(key) || active.has(key)) return
+          active.add(key)
+          try {
+            results.set(key, await load(item.id).catch(() => null))
+          } finally {
+            active.delete(key)
+          }
+        })
+      }
     },
   }
 }
