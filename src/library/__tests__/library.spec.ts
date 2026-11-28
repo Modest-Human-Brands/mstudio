@@ -4,6 +4,16 @@ import { formatBytes, formatDuration, ratioLabel, resolutionLabel, sourceName } 
 import { CAPTION, GAP, aspect, layout, visible } from '../masonry'
 import { createThumbnailQueue } from '../thumbnailQueue'
 import { totals } from '../totals'
+import {
+  audioNames,
+  bestRendition,
+  bridgeDashAudio,
+  engineFor,
+  playbackError,
+  startAtBestQuality,
+  type DashMedia,
+  type RenditionList,
+} from '../player'
 
 const photo = { kind: 'photo' as const, width: 4000, height: 3000 }
 const settle = () => new Promise((resolve) => setTimeout(resolve))
@@ -35,6 +45,104 @@ describe('format', () => {
     expect(ratioLabel(1080, 1920)).toBe('9:16')
     expect(ratioLabel(1366, 768)).toBe('16:9')
     expect(ratioLabel(2390, 1000)).toBe('2.39:1')
+  })
+})
+
+describe('player', () => {
+  it('plays HLS with hls.js, DASH with dash.js and files directly', () => {
+    expect(engineFor('stream', 'application/x-mpegurl')).toBe('hls')
+    expect(engineFor('stream', 'application/dash+xml')).toBe('dash')
+    expect(engineFor('audio')).toBe('file')
+  })
+
+  it('picks the sharpest rendition, then the higher bit rate', () => {
+    const renditions = [
+      { width: 640, height: 360, bitrate: 1 },
+      { width: 1080, height: 1920, bitrate: 5 },
+      { width: 1920, height: 1080, bitrate: 9 },
+    ]
+
+    expect(bestRendition(renditions)).toBe(2)
+  })
+
+  it('chooses the best quality once, after the whole list arrives', async () => {
+    const items = [{ height: 360, width: 640 }]
+    const list = Object.assign(new EventTarget(), items, {
+      length: 1,
+      selectedIndex: -1,
+    }) as unknown as RenditionList & Record<number, object> & { length: number }
+    const watch = startAtBestQuality(() => list)
+
+    watch()
+    list[1] = { height: 720, width: 1280 }
+    list.length = 2
+    list.dispatchEvent(new Event('addrendition'))
+    await settle()
+    expect(list.selectedIndex).toBe(1)
+
+    list.selectedIndex = -1
+    list.dispatchEvent(new Event('addrendition'))
+    watch()
+    await settle()
+    expect(list.selectedIndex).toBe(-1)
+  })
+
+  it('names audio tracks by label, language or number', () => {
+    const names = audioNames([
+      { index: 0, lang: 'fr' },
+      { index: 1, lang: 'en', labels: [{ text: 'Commentary' }] },
+      { index: 2, lang: 'und' },
+      { index: 3, lang: 'fr' },
+    ])
+
+    expect(names).toEqual(['French', 'Commentary', 'Track 3', 'French (2)'])
+  })
+
+  it('lists DASH audio tracks and switches to the one chosen', () => {
+    const dashTracks = [
+      { index: 4, lang: 'en' },
+      { index: 7, lang: 'fr' },
+    ]
+    let current = dashTracks[0]!
+    let initialized = () => {}
+    const events = new EventTarget()
+    const audioTracks = Object.assign([] as { id?: string; enabled: boolean }[], {
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      dispatchEvent: events.dispatchEvent.bind(events),
+    })
+    const media: DashMedia = {
+      engine: {
+        on: (_, listener) => (initialized = listener),
+        getTracksFor: () => dashTracks,
+        getCurrentTrackFor: () => current,
+        setCurrentTrack: (track) => (current = track as (typeof dashTracks)[number]),
+      },
+      audioTracks,
+      addAudioTrack: () => {
+        const track = { enabled: false }
+        audioTracks.push(track)
+        return track
+      },
+      removeAudioTrack: () => {},
+    }
+
+    bridgeDashAudio(media)
+    initialized()
+    expect(audioTracks.map((track) => track.enabled)).toEqual([true, false])
+
+    audioTracks[1]!.enabled = true
+    audioTracks.dispatchEvent(new Event('change'))
+    expect(current.lang).toBe('fr')
+    expect(audioTracks.map((track) => track.enabled)).toEqual([false, true])
+  })
+
+  it('explains why something cannot be played', () => {
+    expect(playbackError('hls', 'fragLoadError')).toContain('is missing')
+    expect(playbackError('dash', 27)).toContain('is missing')
+    expect(playbackError('hls', 'bufferAddCodecError')).toContain('cannot play')
+    expect(playbackError('dash', 99)).toContain('(error 99)')
+    expect(playbackError('file')).toBe("Windows can't play this file's format.")
   })
 })
 

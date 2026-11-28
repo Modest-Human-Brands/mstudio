@@ -40,6 +40,9 @@ pub fn check(app: &AppHandle, library: &Library, which: Which) -> Result<Vec<i64
             continue;
         }
         // The index is not locked here: asking about a folder can take long.
+        if network && library.servers.reconnect(&library.index, &source.path) {
+            changed = true;
+        }
         let status = presence::status(&source.path, &source.volume, &mounted, Path::is_dir);
         let online = status != Status::Offline;
         {

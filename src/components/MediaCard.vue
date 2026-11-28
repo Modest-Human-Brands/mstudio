@@ -20,6 +20,11 @@ const props = defineProps<{
   offline?: boolean
 }>()
 
+const emit = defineEmits<{ open: [] }>()
+
+const playable = computed(() => props.media.kind !== 'photo')
+const open = () => playable.value && emit('open')
+
 /** The two best qualities, so the badge fits the narrowest card. */
 const badge = computed(() => {
   const { kind, incomplete, qualities } = props.media
@@ -45,9 +50,20 @@ const label = computed(() => {
 </script>
 
 <template>
-  <figure class="flex flex-col gap-1" :title="tooltip">
+  <figure
+    class="group flex flex-col gap-1"
+    :class="{ 'cursor-pointer outline-none': playable }"
+    :title="tooltip"
+    :role="playable ? 'button' : undefined"
+    :tabindex="playable ? 0 : undefined"
+    :aria-label="playable ? `Open ${media.name}` : undefined"
+    @click="open"
+    @keydown.enter.prevent="open"
+    @keydown.space.prevent="open"
+  >
     <div
       class="relative flex items-center justify-center overflow-hidden rounded-lg border border-line bg-raised"
+      :class="{ 'group-hover:border-accent group-focus-visible:border-accent': playable }"
       :style="{ height: `${thumbHeight}px` }"
     >
       <div v-if="media.kind === 'audio'" class="flex flex-col items-center gap-2 text-muted">

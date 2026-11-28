@@ -8,9 +8,12 @@ mod locations;
 mod media;
 mod prepare;
 mod presence;
+mod preview;
 mod scan;
+pub mod servers;
 mod shell;
 mod skip;
+mod smb;
 mod streams;
 mod thumbnail;
 mod watch;
@@ -25,7 +28,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use db::{Index, MediaRow, Source, Target};
+use db::{Index, Item, MediaRow, Source, Target};
 use locations::Location;
 use watch::Which;
 
@@ -51,6 +54,9 @@ pub struct Library {
     /// Sources that cannot be reached at the moment.
     offline: Mutex<HashSet<i64>>,
     preparing: Mutex<prepare::Preparing>,
+    servers: servers::Servers,
+    /// The item open in the viewer, the only one whose files are served.
+    opened: Mutex<Option<preview::Opened>>,
     paused_marker: PathBuf,
     thumbnails: PathBuf,
 }
@@ -109,6 +115,103 @@ impl Library {
             self.changed.notify_all();
         }
     }
+}
+
+/// What the viewer shows about an item, beyond what the grid already knows.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    /// Where to play it from, after the protocol's address. None for stream
+    /// pieces that no playlist describes.
+    url: Option<String>,
+    /// "HLS", "DASH", "Stream pieces" or the file's extension.
+    format: String,
+    folder: String,
+    modified: i64,
+}
+
+/// Lets the viewer play one item, in place of any opened before.
+fn open(item: &Item, id: i64) -> Result<(Details, Option<preview::Opened>), String> {
+    let Some((head, cloud)) = item.files.first() else {
+        return Err("This item is no longer in the library.".into());
+    };
+    let extension = head
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_uppercase())
+        .unwrap_or_default();
+    let format = match (item.stream, item.incomplete, extension.as_str()) {
+        (true, true, _) => "Stream pieces".to_string(),
+        (true, false, "MPD") => "DASH".to_string(),
+        (true, false, _) => "HLS".to_string(),
+        _ => extension,
+    };
+    let mut details = Details {
+        url: None,
+        format,
+        folder: head
+            .parent()
+            .map(|folder| folder.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        modified: item.modified,
+    };
+    if item.incomplete {
+        return Ok((details, None));
+    }
+    // Playing an online-only file would download it.
+    if *cloud {
+        return Err("This file is online only. Download it to play it here.".into());
+    }
+    if !head.is_file() {
+        return Err("The file is no longer there. Rescan its source.".into());
+    }
+    let local = item
+        .files
+        .iter()
+        .filter(|(_, cloud)| !cloud)
+        .map(|(path, _)| path.as_path());
+    let opened = preview::Opened::new(id, local);
+    details.url = Some(opened.address(head));
+    Ok((details, Some(opened)))
+}
+
+#[tauri::command]
+pub async fn library_open(library: State<'_, Arc<Library>>, id: i64) -> Result<Details, String> {
+    let (item, source) = {
+        let index = library.index.lock().expect("library index lock");
+        (
+            index.item(id).map_err(message)?,
+            index.file_source(id).map_err(message)?,
+        )
+    };
+    let (Some(item), Some(source)) = (item, source) else {
+        return Err("This item is no longer in the library.".into());
+    };
+    if !library.is_reachable(source) {
+        return Err("Its drive is disconnected. Connect it to play this.".into());
+    }
+    let (details, opened) = open(&item, id)?;
+    *library.opened.lock().expect("opened item lock") = opened;
+    Ok(details)
+}
+
+#[tauri::command]
+pub fn library_close(library: State<'_, Arc<Library>>) {
+    *library.opened.lock().expect("opened item lock") = None;
+}
+
+/// Answers the player's requests away from the window's own thread.
+pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.register_asynchronous_uri_scheme_protocol(
+        preview::PROTOCOL,
+        |context, request, responder| {
+            let app = context.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let library = app.state::<Arc<Library>>();
+                let opened = library.opened.lock().expect("opened item lock");
+                responder.respond(preview::answer(opened.as_ref(), &request));
+            });
+        },
+    )
 }
 
 /// False if another drive now has the letter the folder was saved under.
@@ -192,6 +295,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         picked: Mutex::default(),
         offline: Mutex::default(),
         preparing: Mutex::default(),
+        servers: servers::Servers::new(&app.config().identifier),
+        opened: Mutex::default(),
         paused_marker,
         thumbnails,
     }));
@@ -361,6 +466,9 @@ pub async fn library_snapshot(library: Shared<'_>) -> Result<Snapshot, String> {
     let mut sources = index.sources().map_err(message)?;
     for source in &mut sources {
         source.online = !offline.contains(&source.id);
+        if !source.online {
+            source.sign_in = library.servers.sign_in_needed(&index, &source.path);
+        }
     }
     Ok(Snapshot {
         sources,
@@ -471,6 +579,7 @@ pub async fn library_scan(
         library.stop_scanning(id);
     }
     thumbnail::forget(&library.thumbnails, &scope.forgotten_files);
+    library.servers.remember(&library.index);
     library.picked.lock().expect("picked folders lock").clear();
     library.set_paused(false);
     for id in scope.scan {
@@ -541,6 +650,7 @@ pub async fn library_remove_source(id: i64, library: Shared<'_>) -> Result<(), S
         .remove_source(id)
         .map_err(message)?;
     thumbnail::forget(&library.thumbnails, &files);
+    library.servers.remember(&library.index);
     Ok(())
 }
 

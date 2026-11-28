@@ -97,7 +97,19 @@ export default defineConfig({
       },
     ],
   },
-  plugins: lazyPlugins(() => [vue(), vueDevTools(), tailwindcss()]),
+  plugins: lazyPlugins(() => [
+    vue({
+      template: {
+        compilerOptions: {
+          // The Video.js player's elements are not Vue components.
+          isCustomElement: (tag) =>
+            /^(video-player|video-neutral-skin|hlsjs-video|dash-video)$/.test(tag),
+        },
+      },
+    }),
+    vueDevTools(),
+    tailwindcss(),
+  ]),
   server: {
     watch: {
       ignored: ['**/src-tauri/**', '**/old-repo/**'],

@@ -17,8 +17,8 @@ export function summary(locations: Location[], ticked: Ticked) {
   const count = `${chosen.length} ${chosen.length === 1 ? 'location' : 'locations'} selected`
   const bytes = chosen.reduce((sum, location) => sum + (location.used ?? 0), 0)
   if (!bytes) return count
-  // A folder's size is not known without scanning it.
-  const folders = chosen.some((location) => location.group === 'folder')
+  // The size of a folder or share is not known without scanning it.
+  const folders = chosen.some((location) => location.used === null)
   return `${count} · about ${formatBytes(bytes)}${folders ? ' plus chosen folders' : ''} to scan`
 }
 

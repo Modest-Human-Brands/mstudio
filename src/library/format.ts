@@ -36,6 +36,10 @@ export function formatDuration(milliseconds: number) {
   return text.startsWith('0') ? text.slice(1) : text
 }
 
+const date = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' })
+
+export const formatDate = (milliseconds: number) => date.format(milliseconds)
+
 /** The shorter side, as in "2160p". */
 export const resolutionLabel = (width: number, height: number) => `${Math.min(width, height)}p`
 

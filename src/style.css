@@ -27,6 +27,26 @@ body {
   @apply bg-canvas font-sans text-sm text-body select-none;
 }
 
+/* The Video.js player fills its box, in the app's colors. */
+.media-player {
+  display: block;
+  position: absolute;
+  inset: 0;
+
+  & video-neutral-skin {
+    display: block;
+    width: 100%;
+    height: 100%;
+    --media-accent-color: var(--color-accent);
+    --media-accent-text-color: var(--color-title);
+    --media-border-color: var(--color-line);
+    --media-focus-ring-color: var(--color-accent);
+    --media-border-radius: 8px;
+    --media-font-family: var(--font-sans);
+    --media-controls-before-start: visible;
+  }
+}
+
 /*
  * Scrollbars in the theme colors. Setting scrollbar-width or scrollbar-color
  * would make Chromium ignore these rules.

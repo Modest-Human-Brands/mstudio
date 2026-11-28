@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::db::{Source, Target};
 use super::drives::{Drive, Group};
-use super::skip;
+use super::{skip, smb};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +72,10 @@ pub fn assemble(drives: Vec<Drive>, sources: &[Source], picked: &[Target]) -> Ve
 
     let folder = |path: String, volume: String, label: String, added: bool, online: bool| {
         // A drive that is not connected is listed here under its saved name.
-        let kind = if label.is_empty() {
+        let share = label.is_empty() && smb::host_of(&path).is_some();
+        let kind = if share {
+            "Network share"
+        } else if label.is_empty() {
             "Chosen folder"
         } else {
             "Drive"
@@ -89,7 +92,7 @@ pub fn assemble(drives: Vec<Drive>, sources: &[Source], picked: &[Target]) -> Ve
             } else {
                 format!("{kind} · offline")
             },
-            group: Group::Folder,
+            group: if share { Group::Network } else { Group::Folder },
             removable: false,
             used: None,
             added,
@@ -119,6 +122,7 @@ pub fn assemble(drives: Vec<Drive>, sources: &[Source], picked: &[Target]) -> Ve
             true,
         )
     });
+    let drive_count = locations.len();
     for location in saved.chain(new) {
         if !locations.iter().any(|other| other.id == location.id) {
             locations.push(location);
@@ -129,18 +133,17 @@ pub fn assemble(drives: Vec<Drive>, sources: &[Source], picked: &[Target]) -> Ve
         .iter()
         .map(|l| (l.id.clone(), l.volume.clone(), l.path.clone()))
         .collect();
-    for location in &mut locations {
-        if location.group == Group::Folder {
-            location.inside = all
-                .iter()
-                .filter(|(id, volume, path)| {
-                    *id != location.id
-                        && *volume == location.volume
-                        && skip::covers(Path::new(path), Path::new(&location.path))
-                })
-                .map(|(id, ..)| id.clone())
-                .collect();
-        }
+    // A whole drive is scanned in its own right, even if a folder is above it.
+    for location in locations.iter_mut().skip(drive_count) {
+        location.inside = all
+            .iter()
+            .filter(|(id, volume, path)| {
+                *id != location.id
+                    && *volume == location.volume
+                    && skip::covers(Path::new(path), Path::new(&location.path))
+            })
+            .map(|(id, ..)| id.clone())
+            .collect();
     }
     locations
 }
@@ -170,7 +173,29 @@ mod tests {
             scanned: true,
             count: 0,
             online,
+            sign_in: None,
         }
+    }
+
+    #[test]
+    fn lists_a_servers_shares_with_the_network() {
+        let locations = assemble(
+            Vec::new(),
+            &[source(r"\\nas\photos", "", false)],
+            &[Target::from(r"\\nas\music")],
+        );
+
+        let summary: Vec<_> = locations
+            .iter()
+            .map(|l| (l.group, l.detail.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (Group::Network, "Network share · offline"),
+                (Group::Network, "Network share"),
+            ]
+        );
     }
 
     #[test]

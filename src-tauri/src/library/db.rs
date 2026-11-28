@@ -106,9 +106,28 @@ UPDATE sources SET scanned = 0;
 PRAGMA user_version = 4;
 ";
 
+/// Version 5 remembers who signs in to each server. Passwords are not kept here.
+const TO_VERSION_5: &str = "
+CREATE TABLE servers (
+  host TEXT PRIMARY KEY,
+  user TEXT NOT NULL
+);
+PRAGMA user_version = 5;
+";
+
 /// Files that are items of their own: not part of a stream, and either a
 /// stream's item or something that can be opened by itself.
 const SHOWN: &str = "f.part_of IS NULL AND (f.stream IS NOT NULL OR (f.kind != 3 AND f.piece = 0))";
+
+/// What the viewer needs to know about an item.
+#[derive(Debug)]
+pub struct Item {
+    pub stream: bool,
+    pub incomplete: bool,
+    pub modified: i64,
+    /// Each file and whether it is online only. The item's own file is first.
+    pub files: Vec<(PathBuf, bool)>,
+}
 
 /// A folder to scan, on the drive with the ID `volume`. Network shares, and
 /// systems where drives have no ID, leave it empty.
@@ -155,6 +174,15 @@ pub struct Source {
     pub count: i64,
     /// False while the folder cannot be reached. Set by the caller.
     pub online: bool,
+    /// Set by the caller when its server needs the user to sign in again.
+    pub sign_in: Option<Login>,
+}
+
+/// Who signs in to a server.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Login {
+    pub host: String,
+    pub user: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,6 +271,9 @@ impl Index {
         }
         if version < 4 {
             conn.execute_batch(&format!("BEGIN; {TO_VERSION_4} COMMIT;"))?;
+        }
+        if version < 5 {
+            conn.execute_batch(&format!("BEGIN; {TO_VERSION_5} COMMIT;"))?;
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
@@ -449,9 +480,45 @@ impl Index {
                     volume: row.get(4)?,
                     label: row.get(5)?,
                     online: true,
+                    sign_in: None,
                 })
             })?
             .collect()
+    }
+
+    pub fn servers(&self) -> rusqlite::Result<Vec<Login>> {
+        self.conn
+            .prepare("SELECT host, user FROM servers ORDER BY host")?
+            .query_map([], |row| {
+                Ok(Login {
+                    host: row.get(0)?,
+                    user: row.get(1)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn server_user(&self, host: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT user FROM servers WHERE host = ?1", [host], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    pub fn save_server(&self, login: &Login) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO servers (host, user) VALUES (?1, ?2)
+             ON CONFLICT (host) DO UPDATE SET user = ?2",
+            params![login.host, login.user],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_server(&self, host: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM servers WHERE host = ?1", [host])?;
+        Ok(())
     }
 
     pub fn source_path(&self, id: i64) -> rusqlite::Result<Option<PathBuf>> {
@@ -582,6 +649,40 @@ impl Index {
             }
         }
         Ok(Some(paths))
+    }
+
+    /// None if `id` is not an item of its own.
+    pub fn item(&self, id: i64) -> rusqlite::Result<Option<Item>> {
+        let found = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT f.stream IS NOT NULL, f.incomplete, f.modified
+                     FROM files f WHERE f.id = ?1 AND {SHOWN}"
+                ),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((stream, incomplete, modified)) = found else {
+            return Ok(None);
+        };
+        let files = self
+            .conn
+            .prepare(
+                "SELECT path, cloud FROM files WHERE id = ?1 OR part_of = ?1
+                 ORDER BY id != ?1, path",
+            )?
+            .query_map([id], |row| {
+                Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Some(Item {
+            stream,
+            incomplete,
+            modified,
+            files,
+        }))
     }
 
     /// The path, type, modified time and cloud state of one indexed file.

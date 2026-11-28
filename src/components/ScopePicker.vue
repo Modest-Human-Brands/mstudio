@@ -7,6 +7,7 @@ import { formatBytes } from '@/library/format'
 import { canTick, includedIn, removals, startsTicked, summary } from '@/library/scope'
 import { useLibraryStore } from '@/stores/library'
 import AppIcon from './AppIcon.vue'
+import ServerDialog from './ServerDialog.vue'
 
 const props = defineProps<{ mode: 'first' | 'edit' }>()
 const emit = defineEmits<{ cancel: [] }>()
@@ -16,6 +17,7 @@ const locations = shallowRef<api.Location[] | null>(null)
 const ticked = ref(new Set<string>())
 const busy = ref(false)
 const error = ref<string | null>(null)
+const connecting = ref(false)
 
 /** Locations already offered, so a reload keeps the user's ticks. */
 const seen = new Set<string>()
@@ -49,15 +51,21 @@ const titles = {
 }
 const hints: Partial<Record<api.Location['group'], string>> = {
   external: 'No external drive or card is connected.',
-  network: 'No network drive is mapped. Use “+ Add folder” to choose a folder on your NAS.',
+  network: 'No server is added and no network drive is mapped.',
+}
+const actions: Partial<Record<api.Location['group'], { label: string; run: () => unknown }>> = {
+  network: { label: '+ Connect to a server', run: () => (connecting.value = true) },
+  folder: { label: '+ Add folder', run: addFolder },
 }
 
 const groups = computed(() => {
   const all = locations.value ?? []
-  const hasDrives = all.some((location) => location.group !== 'folder')
+  const hasDrives = all.some(
+    (location) => location.group === 'internal' || location.group === 'external',
+  )
   return (Object.keys(titles) as api.Location['group'][])
     .map((id) => ({ id, rows: all.filter((location) => location.group === id) }))
-    .filter(({ id, rows }) => rows.length || id === 'folder' || (hasDrives && hints[id]))
+    .filter(({ id, rows }) => rows.length || actions[id] || (hasDrives && hints[id]))
 })
 
 const removed = computed(() => removals(locations.value ?? [], ticked.value))
@@ -68,6 +76,7 @@ const canConfirm = computed(
 
 function icon(location: api.Location) {
   if (location.group === 'folder') return 'folder'
+  if (location.group === 'network') return 'server'
   return location.removable ? 'camera' : 'server'
 }
 
@@ -86,13 +95,24 @@ async function addFolder() {
   error.value = null
   try {
     const path = await api.pickFolder()
-    if (path === null) return
-    await load()
-    const added = locations.value?.find((other) => other.path === path && other.available)
-    if (added) ticked.value.add(added.id)
+    if (path !== null) await tick([path])
   } catch (reason) {
     error.value = String(reason)
   }
+}
+
+/** Reloads the list and ticks what was just added. */
+async function tick(paths: string[]) {
+  await load()
+  for (const path of paths) {
+    const added = locations.value?.find((other) => other.path === path && other.available)
+    if (added) ticked.value.add(added.id)
+  }
+}
+
+function addShares(paths: string[]) {
+  connecting.value = false
+  return tick(paths)
 }
 
 async function confirm() {
@@ -111,7 +131,7 @@ async function confirm() {
 const root = useTemplateRef('root')
 
 onKeyStroke('Escape', () => {
-  if (props.mode === 'edit') emit('cancel')
+  if (props.mode === 'edit' && !connecting.value) emit('cancel')
 })
 
 // Picks up a card or drive connected while the user was elsewhere.
@@ -190,12 +210,12 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
             {{ hints[group.id] }}
           </p>
           <button
-            v-if="group.id === 'folder'"
+            v-if="actions[group.id]"
             type="button"
             :class="[button, 'self-start text-muted hover:bg-field hover:text-title']"
-            @click="addFolder"
+            @click="actions[group.id]!.run()"
           >
-            + Add folder
+            {{ actions[group.id]!.label }}
           </button>
         </fieldset>
       </template>
@@ -229,5 +249,7 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
         {{ mode === 'first' ? 'Start scan' : 'Save and rescan' }}
       </button>
     </footer>
+
+    <ServerDialog v-if="connecting" @close="connecting = false" @added="addShares" />
   </div>
 </template>

@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 
-import type { Source } from '@/library/api'
+import type { Login, Source } from '@/library/api'
 import { formatCount, sourceName } from '@/library/format'
 import { useLibraryStore } from '@/stores/library'
 import AppIcon from './AppIcon.vue'
+import ServerDialog from './ServerDialog.vue'
 
 const library = useLibraryStore()
 const confirming = ref<number | null>(null)
+const signingIn = ref<Login | null>(null)
 
 function status({ id, scanned, online }: Source) {
   if (!online) return { label: 'Offline', dot: 'bg-error' }
@@ -17,6 +19,11 @@ function status({ id, scanned, online }: Source) {
   }
   if (scanned) return { label: 'Synced', dot: 'bg-success' }
   return { label: 'Not scanned', dot: 'bg-error' }
+}
+
+function signedIn() {
+  signingIn.value = null
+  return library.refresh()
 }
 
 async function remove(id: number) {
@@ -66,6 +73,14 @@ async function remove(id: number) {
               {{ status(source).label }}
             </span>
             <button
+              v-if="source.signIn"
+              type="button"
+              class="shrink-0 cursor-pointer text-xs font-medium text-title"
+              @click="signingIn = source.signIn"
+            >
+              Sign in
+            </button>
+            <button
               v-if="source.online && !library.scanning.includes(source.id)"
               type="button"
               class="sr-only shrink-0 cursor-pointer text-xs text-muted group-focus-within:not-sr-only group-hover:not-sr-only hover:text-title"
@@ -101,5 +116,7 @@ async function remove(id: number) {
         </li>
       </ul>
     </section>
+
+    <ServerDialog v-if="signingIn" :login="signingIn" @close="signedIn" />
   </nav>
 </template>

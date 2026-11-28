@@ -5,6 +5,7 @@ import EmptyLibrary from '@/components/EmptyLibrary.vue'
 import LibrarySidebar from '@/components/LibrarySidebar.vue'
 import LibraryTotals from '@/components/LibraryTotals.vue'
 import MediaGrid from '@/components/MediaGrid.vue'
+import MediaViewer from '@/components/MediaViewer.vue'
 import ScopePicker from '@/components/ScopePicker.vue'
 import { formatCount, sourceName } from '@/library/format'
 import { useLibraryStore } from '@/stores/library'
@@ -134,6 +135,8 @@ async function retry() {
         <span v-else-if="library.loaded">No media yet</span>
       </footer>
     </main>
+
+    <MediaViewer v-if="library.viewing" class="absolute inset-0 z-20" />
 
     <div
       v-if="library.pickerOpen"

@@ -9,7 +9,7 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
 
-    builder
+    library::register(builder)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
@@ -22,6 +22,11 @@ pub fn run() {
             library::library_check_sources,
             library::library_remove_source,
             library::library_thumbnail,
+            library::library_open,
+            library::library_close,
+            library::servers::smb_discover,
+            library::servers::smb_connect,
+            library::servers::smb_add_shares,
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

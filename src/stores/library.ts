@@ -38,6 +38,27 @@ export const useLibraryStore = defineStore('library', () => {
     sources.value.find((source) => source.id === preparing.value?.sourceId),
   )
 
+  /** Photos wait for their own viewer. */
+  const playable = computed(() => media.value.filter((item) => item.kind !== 'photo'))
+  const viewingId = ref<number | null>(null)
+  /** The item in the viewer. It closes if a scan removes the item. */
+  const viewing = computed(() => playable.value.find((item) => item.id === viewingId.value))
+
+  function openViewer(id: number) {
+    viewingId.value = id
+  }
+
+  function closeViewer() {
+    viewingId.value = null
+  }
+
+  /** Moves to the item before (-1) or after (1) the one shown. */
+  function step(by: number) {
+    const at = playable.value.findIndex((item) => item.id === viewingId.value)
+    const next = at < 0 ? undefined : playable.value[at + by]
+    if (next) viewingId.value = next.id
+  }
+
   const thumbnails = shallowReactive(new Map<string, string | null>())
   const queue = createThumbnailQueue(api.getThumbnail, thumbnails)
 
@@ -161,11 +182,17 @@ export const useLibraryStore = defineStore('library', () => {
     notice,
     loaded,
     totals: byType,
+    playable,
+    viewing,
+    openViewer,
+    closeViewer,
+    step,
     activeSource,
     thumbnails,
     // Sound files have no picture.
     wantThumbnails: (items: api.Media[]) => queue.want(items.filter((m) => m.kind !== 'audio')),
     start,
+    refresh: () => refresh().catch(report),
     startScan,
     setPaused,
     rescan,

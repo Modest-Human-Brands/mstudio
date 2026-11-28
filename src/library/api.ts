@@ -9,6 +9,20 @@ export interface Source {
   scanned: boolean
   count: number
   online: boolean
+  /** Given when its server needs the user to sign in again. */
+  signIn?: Login | null
+}
+
+export interface Login {
+  host: string
+  user: string
+}
+
+/** A server that announced itself on the network. */
+export interface Server {
+  name: string
+  host: string
+  address: string | null
 }
 
 export interface Media {
@@ -65,6 +79,36 @@ export interface Location {
   inside: string[]
 }
 
+/** What the viewer shows about an item, beyond what the grid already knows. */
+export interface Details {
+  /** Where to play it from. Missing for pieces without a playlist. */
+  url?: string
+  /** A stream's playlist type. */
+  mime?: string
+  /** "HLS", "DASH", "Stream pieces" or the file's extension. */
+  format: string
+  folder: string
+  modified: number
+}
+
+const PLAYLIST_TYPES: Record<string, string> = {
+  HLS: 'application/x-mpegurl',
+  DASH: 'application/dash+xml',
+}
+
+/** Lets the viewer play one item, in place of any opened before. */
+export async function openMedia(id: number): Promise<Details> {
+  const found = await invoke<Omit<Details, 'url' | 'mime'> & { url: string | null }>(
+    'library_open',
+    { id },
+  )
+  // The address already spells out the path; only its start differs by platform.
+  const url = found.url === null ? undefined : convertFileSrc('', 'media') + found.url
+  return { ...found, url, mime: PLAYLIST_TYPES[found.format] }
+}
+
+export const closeMedia = () => invoke<void>('library_close')
+
 export interface ScanEvent {
   sourceId: number
   found: number
@@ -80,6 +124,16 @@ export const getLocations = () => invoke<Location[]>('library_locations')
 export const pickFolder = () => invoke<string | null>('library_pick_folder')
 
 export const startScan = (ids: string[]) => invoke<void>('library_scan', { ids })
+
+export const discoverServers = () => invoke<Server[]>('smb_discover')
+
+/** Signs in and lists the server's shares. */
+export const connectServer = (host: string, user: string, password: string) =>
+  invoke<{ host: string; shares: string[] }>('smb_connect', { host, user, password })
+
+/** Offers shares in the picker. Returns their paths. */
+export const addShares = (host: string, shares: string[]) =>
+  invoke<string[]>('smb_add_shares', { host, shares })
 
 /** Scans one source again, or all of them when `id` is null. */
 export const rescan = (id: number | null) => invoke<void>('library_rescan', { id })
