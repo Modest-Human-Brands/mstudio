@@ -9,6 +9,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use super::db::{FileRecord, Index};
 use super::media::{self, Header, Kind};
+use super::skip::{self, attributes};
 
 const BATCH: usize = 200;
 
@@ -22,47 +23,28 @@ pub struct Outcome {
     pub cancelled: bool,
 }
 
-#[cfg(windows)]
-mod attributes {
-    use std::fs::Metadata;
-    use std::os::windows::fs::MetadataExt;
-
-    const HIDDEN: u32 = 0x2;
-    const SYSTEM: u32 = 0x4;
-    const OFFLINE: u32 = 0x1000;
-    const RECALL_ON_OPEN: u32 = 0x4_0000;
-    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
-
-    pub fn is_hidden(metadata: &Metadata) -> bool {
-        metadata.file_attributes() & (HIDDEN | SYSTEM) != 0
-    }
-
-    /// Reading such a file would download it from a cloud service.
-    pub fn is_cloud_only(metadata: &Metadata) -> bool {
-        metadata.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
-    }
-}
-
-#[cfg(not(windows))]
-mod attributes {
-    use std::fs::Metadata;
-
-    pub fn is_hidden(_: &Metadata) -> bool {
+/// Lets a running scan be paused or stopped. `()` never does either.
+pub trait Control {
+    fn is_paused(&self) -> bool {
         false
     }
 
-    pub fn is_cloud_only(_: &Metadata) -> bool {
-        false
+    /// Waits while the scan is paused. Returns false if it must stop.
+    fn proceed(&self) -> bool {
+        true
     }
 }
 
-/// Hidden and system entries are skipped, except the folder the user chose.
+impl Control for () {}
+
 fn is_wanted(entry: &DirEntry) -> bool {
+    // The folder the user chose is always scanned.
     entry.depth() == 0
-        || (!entry.file_name().to_string_lossy().starts_with('.')
-            && !entry
-                .metadata()
-                .is_ok_and(|metadata| attributes::is_hidden(&metadata)))
+        || !skip::is_skipped(
+            entry.path(),
+            entry.metadata().ok().as_ref(),
+            entry.file_type().is_dir(),
+        )
 }
 
 fn modified_millis(metadata: &Metadata) -> i64 {
@@ -95,6 +77,7 @@ pub fn scan_source(
     source_id: i64,
     root: &Path,
     scan: i64,
+    control: &impl Control,
     mut progress: impl FnMut(u64),
 ) -> Result<Outcome, String> {
     // If the folder itself cannot be read, keep everything already indexed.
@@ -108,6 +91,18 @@ pub fn scan_source(
 
     let walker = WalkDir::new(root).follow_links(false).into_iter();
     for entry in walker.filter_entry(is_wanted) {
+        if control.is_paused() {
+            // Show what was found so far before waiting.
+            if !save(index, source_id, &mut batch, scan).map_err(database)? {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            progress(outcome.found);
+        }
+        if !control.proceed() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -214,7 +209,7 @@ mod tests {
     }
 
     fn run(index: &Mutex<Index>, id: i64, root: &Path, scan: i64) -> Outcome {
-        scan_source(index, id, root, scan, |_| {}).unwrap()
+        scan_source(index, id, root, scan, &(), |_| {}).unwrap()
     }
 
     #[test]
@@ -261,7 +256,7 @@ mod tests {
 
         fs::remove_dir_all(&root).unwrap();
 
-        assert!(scan_source(&index, id, &root, 2, |_| {}).is_err());
+        assert!(scan_source(&index, id, &root, 2, &(), |_| {}).is_err());
         assert_eq!(names(&index), ["a.jpg"]);
     }
 
@@ -274,6 +269,60 @@ mod tests {
 
         assert!(run(&index, id, dir.path(), 1).cancelled);
         assert!(names(&index).is_empty());
+    }
+
+    /// Pauses before the second entry, then stops or goes on.
+    struct PauseOnce {
+        checks: std::cell::Cell<u32>,
+        resume: bool,
+    }
+
+    impl Control for PauseOnce {
+        fn is_paused(&self) -> bool {
+            self.checks.get() == 1
+        }
+
+        fn proceed(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            self.resume || self.checks.get() < 2
+        }
+    }
+
+    #[test]
+    fn a_paused_scan_goes_on_where_it_stopped_or_can_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg");
+        write(dir.path(), "b.jpg");
+
+        for resume in [true, false] {
+            let (index, id) = setup(dir.path());
+            let control = PauseOnce {
+                checks: Default::default(),
+                resume,
+            };
+
+            let outcome = scan_source(&index, id, dir.path(), 1, &control, |_| {}).unwrap();
+
+            assert_eq!(outcome.cancelled, !resume);
+            assert_eq!(names(&index).len(), if resume { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn skips_code_projects_unless_chosen_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg");
+        write(dir.path(), "site/package.json");
+        write(dir.path(), "site/logo.png");
+        let (index, id) = setup(dir.path());
+        run(&index, id, dir.path(), 1);
+        assert_eq!(names(&index), ["a.jpg"]);
+
+        let site = dir.path().join("site");
+        let (index, id) = setup(&site);
+        run(&index, id, &site, 1);
+
+        assert_eq!(names(&index), ["logo.png"]);
     }
 
     #[cfg(windows)]

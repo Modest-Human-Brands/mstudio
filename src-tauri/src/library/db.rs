@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::media::{Header, Kind};
+use super::skip;
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -71,8 +72,18 @@ pub enum AddSource {
     Added { id: i64, replaced: Vec<i64> },
     /// The folder is already a source.
     Existing(i64),
-    /// The folder is inside an existing source, so its files are already listed.
-    Inside(String),
+    /// An existing source's scan includes the folder, so its files are listed.
+    Inside,
+}
+
+/// What changed when the user confirmed which locations to scan.
+#[derive(Debug, Default)]
+pub struct Scope {
+    pub removed_sources: Vec<i64>,
+    /// Files of removed sources, whose thumbnails can be deleted.
+    pub forgotten_files: Vec<i64>,
+    /// Sources to scan now.
+    pub scan: Vec<i64>,
 }
 
 pub struct Index {
@@ -116,8 +127,8 @@ impl Index {
             if other_path == path {
                 return Ok(AddSource::Existing(*id));
             }
-            if path.starts_with(other_path) {
-                return Ok(AddSource::Inside(other.clone()));
+            if skip::covers(other_path, path) {
+                return Ok(AddSource::Inside);
             }
         }
 
@@ -127,10 +138,11 @@ impl Index {
         )?;
         let id = tx.last_insert_rowid();
 
-        // Move files from folders inside the new one, then drop those sources.
+        // Move files from folders the new one includes, then drop those sources.
+        // A folder its scan would skip stays a source of its own.
         let mut replaced = Vec::new();
         for (other_id, other) in &existing {
-            if Path::new(other).starts_with(path) {
+            if skip::covers(path, Path::new(other)) {
                 tx.execute(
                     "UPDATE files SET source_id = ?1 WHERE source_id = ?2",
                     params![id, other_id],
@@ -153,6 +165,38 @@ impl Index {
         tx.execute("DELETE FROM sources WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(files)
+    }
+
+    /// Makes the library's sources match the chosen folders. A folder that
+    /// another chosen folder includes does not become a source of its own.
+    pub fn set_scope(&mut self, chosen: &[PathBuf]) -> rusqlite::Result<Scope> {
+        let mut scope = Scope::default();
+        for source in self.sources()? {
+            if !chosen.iter().any(|path| path == Path::new(&source.path)) {
+                scope.forgotten_files.extend(self.remove_source(source.id)?);
+                scope.removed_sources.push(source.id);
+            }
+        }
+        // Outer folders first, so inner ones are found to be included.
+        let mut ordered: Vec<&PathBuf> = chosen.iter().collect();
+        ordered.sort_by_key(|path| path.components().count());
+        for path in ordered {
+            match self.add_source(path)? {
+                AddSource::Added { id, replaced } => {
+                    scope.removed_sources.extend(replaced);
+                    scope.scan.push(id);
+                }
+                AddSource::Existing(id) => scope.scan.push(id),
+                AddSource::Inside => {}
+            }
+        }
+        scope.scan.retain(|id| !scope.removed_sources.contains(id));
+        // An interrupted rescan is then resumed the next time the app starts.
+        for id in &scope.scan {
+            self.conn
+                .execute("UPDATE sources SET scanned = 0 WHERE id = ?1", [id])?;
+        }
+        Ok(scope)
     }
 
     pub fn sources(&self) -> rusqlite::Result<Vec<Source>> {
@@ -346,7 +390,7 @@ mod tests {
         );
         assert_eq!(
             index.add_source(Path::new("/media/day1")).unwrap(),
-            AddSource::Inside("/media".into())
+            AddSource::Inside
         );
         // A shared name prefix is not the same as being inside.
         added(index.add_source(Path::new("/media-old")).unwrap());
@@ -369,6 +413,43 @@ mod tests {
         let sources = index.sources().unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!((sources[0].id, sources[0].count), (id, 1));
+    }
+
+    #[test]
+    fn a_folder_a_parent_would_skip_stays_its_own_source() {
+        let mut index = Index::in_memory().unwrap();
+        let art = added(
+            index
+                .add_source(Path::new("/media/node_modules/art"))
+                .unwrap(),
+        );
+
+        let result = index.add_source(Path::new("/media")).unwrap();
+
+        assert!(matches!(result, AddSource::Added { replaced, .. } if replaced.is_empty()));
+        assert_eq!(index.sources().unwrap()[0].id, art);
+        assert_eq!(index.sources().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn confirming_a_scope_adds_removes_and_rescans() {
+        let mut index = Index::in_memory().unwrap();
+        let old = added(index.add_source(Path::new("/old")).unwrap());
+        let kept = added(index.add_source(Path::new("/kept")).unwrap());
+        index.upsert_files(old, &[record("/old/a.jpg")], 1).unwrap();
+        index.finish_scan(kept, 1, &[]).unwrap();
+
+        let scope = index
+            .set_scope(&["/new/day1".into(), "/kept".into(), "/new".into()])
+            .unwrap();
+
+        assert_eq!(scope.removed_sources, [old]);
+        assert_eq!(scope.forgotten_files.len(), 1);
+        let sources = index.sources().unwrap();
+        let paths: Vec<_> = sources.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["/kept", "/new"]);
+        assert_eq!(scope.scan.len(), 2);
+        assert!(sources.iter().all(|source| !source.scanned));
     }
 
     #[test]

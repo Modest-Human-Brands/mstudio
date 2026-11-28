@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import AppIcon from './AppIcon.vue'
 
-defineEmits<{ add: [] }>()
+defineEmits<{ choose: [] }>()
 </script>
 
 <template>
@@ -22,15 +22,16 @@ defineEmits<{ add: [] }>()
       </div>
       <h1 class="relative text-base font-medium text-title">Add your media</h1>
       <p class="relative w-75 text-center">
-        MStudio scans folders to build your library. Your files are never moved or changed.
+        MStudio scans drives and folders to build your library. Your files are never moved or
+        changed.
       </p>
     </div>
     <button
       type="button"
       class="relative cursor-pointer rounded-lg bg-title px-6 py-2 font-medium text-canvas hover:bg-body"
-      @click="$emit('add')"
+      @click="$emit('choose')"
     >
-      Add folder
+      Choose what to scan
     </button>
   </div>
 </template>

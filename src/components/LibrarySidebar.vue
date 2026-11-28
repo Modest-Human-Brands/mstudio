@@ -9,7 +9,10 @@ const library = useLibraryStore()
 const confirming = ref<number | null>(null)
 
 function status(id: number, scanned: boolean) {
-  if (library.scanning.includes(id)) return { label: 'Scanning', dot: 'bg-warning' }
+  if (library.scanning.includes(id)) {
+    const active = library.scanning[0] === id ? 'Scanning' : 'Waiting'
+    return { label: library.paused ? 'Paused' : active, dot: 'bg-warning' }
+  }
   if (scanned) return { label: 'Synced', dot: 'bg-success' }
   return { label: 'Not scanned', dot: 'bg-error' }
 }
@@ -37,9 +40,9 @@ async function remove(id: number) {
         <button
           type="button"
           class="cursor-pointer rounded p-0.5 hover:text-title"
-          aria-label="Add folder"
-          title="Add folder"
-          @click="library.addFolder()"
+          aria-label="Choose what to scan"
+          title="Choose what to scan"
+          @click="library.pickerOpen = true"
         >
           <AppIcon name="plus" class="size-3.5" />
         </button>

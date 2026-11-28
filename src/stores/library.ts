@@ -15,6 +15,11 @@ export const useLibraryStore = defineStore('library', () => {
   const media = shallowRef<api.Media[]>([])
   const scanning = ref<number[]>([])
   const found = ref(0)
+  const paused = ref(false)
+  /** The source picker, opened over a library that already has sources. */
+  const pickerOpen = ref(false)
+  /** The user chose "Scan later" on the first screen. */
+  const scanLater = ref(false)
   const notice = ref<string | null>(null)
   const loaded = ref(false)
 
@@ -39,6 +44,7 @@ export const useLibraryStore = defineStore('library', () => {
     sources.value = snapshot.sources
     media.value = snapshot.media
     scanning.value = snapshot.scanning
+    paused.value = snapshot.paused
     loaded.value = true
   }
 
@@ -69,10 +75,19 @@ export const useLibraryStore = defineStore('library', () => {
     }
   }
 
-  async function addFolder() {
+  /** Errors are left to the source picker, which stays open to show them. */
+  async function startScan(paths: string[]) {
     notice.value = null
+    await api.startScan(paths)
+    pickerOpen.value = false
+    scanLater.value = false
+    await refresh().catch(report)
+  }
+
+  async function setPaused(value: boolean) {
     try {
-      if (await api.addFolder()) await refresh()
+      await api.setPaused(value)
+      paused.value = value
     } catch (error) {
       report(error)
     }
@@ -93,6 +108,9 @@ export const useLibraryStore = defineStore('library', () => {
     media,
     scanning,
     found,
+    paused,
+    pickerOpen,
+    scanLater,
     notice,
     loaded,
     totalBytes,
@@ -100,7 +118,8 @@ export const useLibraryStore = defineStore('library', () => {
     thumbnails,
     wantThumbnails: (items: api.Media[]) => queue.want(items),
     start,
-    addFolder,
+    startScan,
+    setPaused,
     removeSource,
   }
 })

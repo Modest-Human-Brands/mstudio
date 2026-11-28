@@ -7,10 +7,18 @@ import App from '../App.vue'
 import router from '../router'
 import type { Snapshot } from '../library/api'
 
+const commands: [string, unknown][] = []
+
 async function render(snapshot: Snapshot) {
-  mockIPC((command) => (command === 'library_snapshot' ? snapshot : null), {
-    shouldMockEvents: true,
-  })
+  commands.length = 0
+  mockIPC(
+    (command, args) => {
+      commands.push([command, args])
+      if (command === 'library_snapshot') return snapshot
+      return command === 'library_locations' ? [] : null
+    },
+    { shouldMockEvents: true },
+  )
   void router.push('/')
   await router.isReady()
   const wrapper = mount(App, { global: { plugins: [router, createPinia()] } })
@@ -21,8 +29,12 @@ async function render(snapshot: Snapshot) {
 describe('App', () => {
   afterEach(() => clearMocks())
 
-  it('invites the user to add a folder when the library is empty', async () => {
-    const wrapper = await render({ sources: [], media: [], scanning: [] })
+  it('opens an empty library on the picker, which can be put off', async () => {
+    const wrapper = await render({ sources: [], media: [], scanning: [], paused: false })
+
+    expect(wrapper.text()).toContain('Choose what MStudio scans')
+    const later = wrapper.findAll('button').find((button) => button.text() === 'Scan later')
+    await later!.trigger('click')
 
     expect(wrapper.text()).toContain('Add your media')
     expect(wrapper.text()).toContain('No media yet')
@@ -44,10 +56,19 @@ describe('App', () => {
         },
       ],
       scanning: [1],
+      paused: false,
     })
 
     expect(wrapper.text()).toContain('Footage')
     expect(wrapper.text()).toContain('Scanning D:\\Footage')
     expect(wrapper.text()).toContain('1 item · 2.0 KB')
+
+    const pause = wrapper.findAll('button').find((button) => button.text() === 'Pause')
+    await pause!.trigger('click')
+    await flushPromises()
+
+    expect(commands).toContainEqual(['library_set_paused', { paused: true }])
+    expect(wrapper.text()).toContain('Scan paused · D:\\Footage')
+    expect(wrapper.text()).toContain('Resume')
   })
 })

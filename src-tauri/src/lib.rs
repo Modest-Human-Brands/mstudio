@@ -14,7 +14,10 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             library::library_snapshot,
-            library::library_add_folder,
+            library::library_locations,
+            library::library_pick_folder,
+            library::library_scan,
+            library::library_set_paused,
             library::library_remove_source,
             library::library_thumbnail,
         ])
