@@ -9,14 +9,18 @@
 
 ## Features
 
-The order is proposed, not final.
+First release: find and remove duplicates
 
-- [ ] Basic library: add a folder, scan, thumbnails, search and filter, viewer, saved index
-- [ ] Selection and logo watermark with progress
+- [ ] Step 1: Scan sources and browse the library (grid, viewer, search, filters)
+- [ ] Step 2: Find exact duplicates and review them without removing anything
+- [ ] Step 3: Remove duplicates (Recycle Bin; clear warning before any permanent delete)
+
+Later (order not decided)
+
+- [ ] Selection and logo, text, tiled and preset watermarks
 - [ ] Photo and video format conversion with a job queue
-- [ ] Tags, projects, and text, tiled and preset watermarks
-- [ ] Whole-computer and drive scanning with source status
-- [ ] Duplicate review
+- [ ] Tags and projects
+- [ ] Similar (not exact) duplicates
 - [ ] Live capture, including an audio level meter in the preview
 - [ ] Nearby devices
 

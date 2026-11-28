@@ -7,7 +7,11 @@ Desktop media studio to organize, process and capture media. Built with Tauri 2,
 
 ## Status
 
-MStudio is being rebuilt. **The app currently opens a placeholder window.** Features will return in small releases; see [TODO.md](TODO.md).
+MStudio is being rebuilt, and features return in small releases; see [TODO.md](TODO.md).
+
+So far you can add folders and browse their photos in a grid. The library is saved between launches. Videos and HEIC photos are listed without thumbnails. Scanning only reads your files: nothing is moved, changed or deleted.
+
+Hidden and system folders and folder links are skipped. Online-only cloud files are listed but not downloaded.
 
 The previous app (live streaming, bulk watermarking and USB token signing) is in the Git history at tag `v0.4.6`.
 
@@ -66,6 +70,10 @@ Android is not set up yet.
 | `src-tauri/` | Rust app and desktop settings  |
 | `public/`    | Static files for the interface |
 | `.github/`   | CI and release workflows       |
+
+Run the Rust tests with `cargo test` inside `src-tauri/`, after one `bun run build`.
+
+The library index is `library.db` in the app data folder; thumbnails are cached in the app cache folder. The interface can load files only from that thumbnail folder.
 
 The Content Security Policy is in `src-tauri/tauri.conf.json`. A feature that loads a new kind of content needs the policy updated. Test it in a built app, not only in `tauri:dev`.
 

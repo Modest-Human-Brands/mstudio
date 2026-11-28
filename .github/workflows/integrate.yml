@@ -89,6 +89,10 @@ jobs:
       - name: ⚙️ Build App (no installer)
         run: bun run tauri build --no-bundle -- --locked
 
+      - name: ✅ Test Rust Code
+        working-directory: src-tauri
+        run: cargo test --locked
+
   version-pr:
     needs:
       - check

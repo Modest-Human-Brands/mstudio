@@ -1,3 +1,5 @@
+mod library;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -8,7 +10,14 @@ pub fn run() {
     }
 
     builder
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
+        .invoke_handler(tauri::generate_handler![
+            library::library_snapshot,
+            library::library_add_folder,
+            library::library_remove_source,
+            library::library_thumbnail,
+        ])
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -17,6 +26,7 @@ pub fn run() {
                         .build(),
                 )?;
             }
+            library::setup(app.handle())?;
             Ok(())
         })
         .run(tauri::generate_context!())
