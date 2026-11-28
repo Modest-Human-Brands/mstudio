@@ -6,6 +6,8 @@ import LibrarySidebar from '@/components/LibrarySidebar.vue'
 import LibraryTotals from '@/components/LibraryTotals.vue'
 import MediaGrid from '@/components/MediaGrid.vue'
 import MediaViewer from '@/components/MediaViewer.vue'
+import MigrationView from '@/components/MigrationView.vue'
+import ScanReports from '@/components/ScanReports.vue'
 import ScopePicker from '@/components/ScopePicker.vue'
 import { formatCount, sourceName } from '@/library/format'
 import { useLibraryStore } from '@/stores/library'
@@ -41,7 +43,12 @@ async function retry() {
   <div v-else class="relative flex">
     <LibrarySidebar />
 
-    <main class="flex min-w-0 grow flex-col">
+    <MigrationView
+      v-if="library.screen === 'migration' && library.sources.length"
+      class="min-w-0 grow"
+    />
+
+    <main v-else class="flex min-w-0 grow flex-col">
       <div
         v-if="library.activeSource"
         class="mx-3 mt-3 flex items-center gap-3 rounded-lg border border-accent bg-accent/25 py-1.5 pr-1.5 pl-4 text-title"
@@ -114,6 +121,8 @@ async function retry() {
           Dismiss
         </button>
       </div>
+
+      <ScanReports v-if="library.scanReports.length" class="mx-3 mt-3" />
 
       <EmptyLibrary
         v-if="library.loaded && !library.sources.length"

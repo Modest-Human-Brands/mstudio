@@ -1,5 +1,6 @@
 //! Makes thumbnails ahead of time for sources that can be disconnected, so
-//! their photos and videos can still be seen while they are away.
+//! their photos and videos can still be seen while they are away. It waits
+//! until no scan is running or queued.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -103,7 +104,7 @@ fn prepare(app: &AppHandle, library: &Library, source_id: i64) {
     report(app, library, Some(progress));
     for group in files.chunks(POOL.current_num_threads()) {
         // Waiting here, outside the shared threads, leaves them free to scan.
-        library.wait_while_paused();
+        library.wait_to_prepare();
         // Stops if the source has been removed or disconnected.
         if !library.is_reachable(source_id) {
             break;

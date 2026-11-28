@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { useTimeoutFn } from '@vueuse/core'
 
 import * as api from '@/library/api'
+import { describeScan } from '@/library/scanReport'
 import { createThumbnailQueue } from '@/library/thumbnailQueue'
 import { totals } from '@/library/totals'
 
@@ -19,11 +20,15 @@ export const useLibraryStore = defineStore('library', () => {
   const found = ref(0)
   const paused = ref(false)
   const preparing = ref<api.Preparing | null>(null)
+  /** What fills the space beside the sidebar. */
+  const screen = ref<'library' | 'migration'>('library')
   /** The source picker, opened over a library that already has sources. */
   const pickerOpen = ref(false)
   /** The user chose "Scan later" on the first screen. */
   const scanLater = ref(false)
   const notice = ref<string | null>(null)
+  /** Reports of finished scans, until the user dismisses them. */
+  const scanReports = ref<string[]>([])
   const loaded = ref(false)
 
   const byType = computed(() => totals(media.value))
@@ -89,6 +94,10 @@ export const useLibraryStore = defineStore('library', () => {
   }
 
   function handleScan(event: api.ScanEvent) {
+    const source = sources.value.find((item) => item.id === event.sourceId)
+    if (event.times) {
+      scanReports.value.push(describeScan(source?.path ?? 'Source', event.found, event.times))
+    }
     found.value = event.done ? 0 : event.found
     if (event.error) notice.value = event.error
     else if (event.done && event.skipped > 0) {
@@ -177,9 +186,11 @@ export const useLibraryStore = defineStore('library', () => {
     offline,
     offlineIds,
     unavailable,
+    screen,
     pickerOpen,
     scanLater,
     notice,
+    scanReports,
     loaded,
     totals: byType,
     playable,

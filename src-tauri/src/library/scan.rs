@@ -3,10 +3,10 @@
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rayon::prelude::*;
-use walkdir::{DirEntry, WalkDir};
+use serde::{Serialize, Serializer};
 
 use super::db::{FileRecord, Index};
 use super::media::{self, Header, Kind};
@@ -24,6 +24,62 @@ pub struct Outcome {
     pub removed: Vec<i64>,
     /// The source was removed while it was being scanned.
     pub cancelled: bool,
+    pub times: Times,
+}
+
+fn millis<S: Serializer>(time: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(time.as_millis() as u64)
+}
+
+/// How many files had their details read, and the time spent on them. Files are
+/// read several at once, so these times add up to more than the wait for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Reads {
+    pub count: u64,
+    #[serde(serialize_with = "millis")]
+    pub time: Duration,
+}
+
+/// Where a finished scan spent its time, leaving out pauses.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Times {
+    #[serde(serialize_with = "millis")]
+    pub total: Duration,
+    pub folders: u64,
+    /// Listing what the folders hold, and leaving out what is skipped.
+    #[serde(serialize_with = "millis")]
+    pub listing: Duration,
+    /// Waiting for the details of new and changed files.
+    #[serde(serialize_with = "millis")]
+    pub details: Duration,
+    pub photos: Reads,
+    pub videos: Reads,
+    pub sounds: Reads,
+    pub stream_files: Reads,
+    #[serde(serialize_with = "millis")]
+    pub database: Duration,
+    #[serde(serialize_with = "millis")]
+    pub grouping: Duration,
+}
+
+impl Times {
+    fn reads(&mut self, kind: Kind) -> &mut Reads {
+        match kind {
+            Kind::Photo => &mut self.photos,
+            Kind::Video => &mut self.videos,
+            Kind::Audio => &mut self.sounds,
+            Kind::Part => &mut self.stream_files,
+        }
+    }
+}
+
+/// Runs `work`, adding how long it took to `total`.
+fn timed<T>(total: &mut Duration, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    *total += start.elapsed();
+    result
 }
 
 /// Lets a running scan be paused or stopped. `()` never does either.
@@ -45,17 +101,7 @@ pub trait Control {
 
 impl Control for () {}
 
-fn is_wanted(entry: &DirEntry) -> bool {
-    // The folder the user chose is always scanned.
-    entry.depth() == 0
-        || !skip::is_skipped(
-            entry.path(),
-            entry.metadata().ok().as_ref(),
-            entry.file_type().is_dir(),
-        )
-}
-
-fn modified_millis(metadata: &Metadata) -> i64 {
+pub(super) fn modified_millis(metadata: &Metadata) -> i64 {
     metadata
         .modified()
         .ok()
@@ -70,27 +116,44 @@ fn save(
     source_id: i64,
     batch: &mut Vec<FileRecord>,
     scan: i64,
+    times: &mut Times,
 ) -> rusqlite::Result<bool> {
-    let files: Vec<(FileRecord, Header)> = POOL.install(|| {
-        std::mem::take(batch)
-            .into_par_iter()
-            .map(|file| {
-                // Reading an online-only file would download it.
-                let header = if file.cloud {
-                    Header::default()
-                } else {
-                    media::read_header(&file.path, file.kind)
-                };
-                (file, header)
-            })
-            .collect()
+    let read: Vec<(FileRecord, Header, Duration)> = timed(&mut times.details, || {
+        POOL.install(|| {
+            std::mem::take(batch)
+                .into_par_iter()
+                .map(|file| {
+                    let start = Instant::now();
+                    // Reading an online-only file would download it.
+                    let header = if file.cloud {
+                        Header::default()
+                    } else {
+                        media::read_header(&file.path, file.kind)
+                    };
+                    (file, header, start.elapsed())
+                })
+                .collect()
+        })
     });
-    let mut index = index.lock().expect("library index lock");
-    if index.source_path(source_id)?.is_none() {
-        return Ok(false);
-    }
-    index.upsert_files(source_id, &files, scan)?;
-    Ok(true)
+    let files: Vec<(FileRecord, Header)> = read
+        .into_iter()
+        .map(|(file, header, took)| {
+            if !file.cloud {
+                let reads = times.reads(file.kind);
+                reads.count += 1;
+                reads.time += took;
+            }
+            (file, header)
+        })
+        .collect();
+    timed(&mut times.database, || {
+        let mut index = index.lock().expect("library index lock");
+        if index.source_path(source_id)?.is_none() {
+            return Ok(false);
+        }
+        index.upsert_files(source_id, &files, scan)?;
+        Ok(true)
+    })
 }
 
 /// A playlist larger than this is not read.
@@ -138,22 +201,25 @@ pub fn scan_source(
     std::fs::read_dir(root).map_err(|error| format!("Cannot read {}: {error}", root.display()))?;
 
     let database = |error: rusqlite::Error| format!("Library database error: {error}");
+    let began = Instant::now();
+    let mut paused = Duration::ZERO;
+    let mut walking = Duration::ZERO;
     let mut outcome = Outcome::default();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut batch: Vec<FileRecord> = Vec::new();
     let mut saved_at = Instant::now();
 
-    let walker = WalkDir::new(root).follow_links(false).into_iter();
-    for entry in walker.filter_entry(is_wanted) {
+    let mut walker = skip::walk(root);
+    while let Some(entry) = timed(&mut walking, || walker.next()) {
         if control.is_paused() {
             // Show what was found so far before waiting.
-            if !save(index, source_id, &mut batch, scan).map_err(database)? {
+            if !save(index, source_id, &mut batch, scan, &mut outcome.times).map_err(database)? {
                 outcome.cancelled = true;
                 return Ok(outcome);
             }
             progress(outcome.found);
         }
-        if !control.proceed() {
+        if !timed(&mut paused, || control.proceed()) {
             outcome.cancelled = true;
             return Ok(outcome);
         }
@@ -165,6 +231,7 @@ pub fn scan_source(
                 continue;
             }
         };
+        outcome.times.folders += u64::from(entry.file_type().is_dir());
         // Links are neither followed nor listed.
         if !entry.file_type().is_file() {
             continue;
@@ -189,11 +256,13 @@ pub fn scan_source(
         };
         outcome.found += 1;
 
-        let unchanged = index
-            .lock()
-            .expect("library index lock")
-            .touch_unchanged(source_id, &file, scan)
-            .map_err(database)?;
+        let unchanged = timed(&mut outcome.times.database, || {
+            index
+                .lock()
+                .expect("library index lock")
+                .touch_unchanged(source_id, &file, scan)
+        })
+        .map_err(database)?;
         if !unchanged {
             batch.push(file);
         }
@@ -203,7 +272,7 @@ pub fn scan_source(
             if !control.is_present() {
                 return Err(gone(root));
             }
-            if !save(index, source_id, &mut batch, scan).map_err(database)? {
+            if !save(index, source_id, &mut batch, scan, &mut outcome.times).map_err(database)? {
                 outcome.cancelled = true;
                 return Ok(outcome);
             }
@@ -212,7 +281,7 @@ pub fn scan_source(
         }
     }
 
-    if !save(index, source_id, &mut batch, scan).map_err(database)? {
+    if !save(index, source_id, &mut batch, scan, &mut outcome.times).map_err(database)? {
         outcome.cancelled = true;
         return Ok(outcome);
     }
@@ -221,13 +290,20 @@ pub fn scan_source(
     if !control.is_present() {
         return Err(gone(root));
     }
-    outcome.removed = index
-        .lock()
-        .expect("library index lock")
-        .finish_scan(source_id, scan, &unreadable)
-        .map_err(database)?;
-    group_streams(index, source_id).map_err(database)?;
+    outcome.removed = timed(&mut outcome.times.database, || {
+        index
+            .lock()
+            .expect("library index lock")
+            .finish_scan(source_id, scan, &unreadable)
+    })
+    .map_err(database)?;
+    timed(&mut outcome.times.grouping, || {
+        group_streams(index, source_id)
+    })
+    .map_err(database)?;
     progress(outcome.found);
+    outcome.times.listing = walking;
+    outcome.times.total = began.elapsed().saturating_sub(paused);
     Ok(outcome)
 }
 
@@ -283,6 +359,25 @@ mod tests {
         assert_eq!(outcome.found, 2);
         assert_eq!(names(&index), ["a.jpg", "b.mp4"]);
         assert_eq!(fs::read(dir.path().join("a.jpg")).unwrap(), b"test");
+    }
+
+    #[test]
+    fn a_scan_reports_where_its_time_went() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg");
+        write(dir.path(), "nested/b.mp3");
+        let (index, id) = setup(dir.path());
+
+        let first = run(&index, id, dir.path(), 1).times;
+        let again = run(&index, id, dir.path(), 2).times;
+
+        assert_eq!(first.folders, 2);
+        assert_eq!((first.photos.count, first.sounds.count), (1, 1));
+        assert!(first.total >= first.details + first.grouping);
+        // Unchanged files are not read again.
+        assert_eq!((again.photos.count, again.sounds.count), (0, 0));
+        let sent = serde_json::to_value(&first).unwrap();
+        assert!(sent["listing"].is_u64() && sent["streamFiles"]["time"].is_u64());
     }
 
     #[test]

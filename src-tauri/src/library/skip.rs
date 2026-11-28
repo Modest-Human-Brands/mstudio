@@ -4,6 +4,8 @@
 use std::fs::Metadata;
 use std::path::Path;
 
+use walkdir::{DirEntry, WalkDir};
+
 #[cfg(windows)]
 pub mod attributes {
     use std::fs::Metadata;
@@ -118,20 +120,90 @@ fn is_named_folder(path: &Path) -> bool {
             .is_some_and(|dir| lower_name(dir) == "users")
 }
 
+/// A user's own folder often holds a stray project file, so it is never treated
+/// as a project: that would hide everything in it.
+fn may_be_project(folder: &Path) -> bool {
+    let is_profile = folder
+        .parent()
+        .is_some_and(|dir| lower_name(dir) == "users");
+    !is_profile && !PERSONAL_FOLDERS.contains(&lower_name(folder).as_str())
+}
+
+/// Looks for each project file in turn. For single folders; a walk reads its
+/// own listings instead.
 fn is_code_project(path: &Path) -> bool {
-    // A user's own folder often holds a stray project file, so it is never
-    // treated as a project: that would hide everything in it.
-    let is_profile = path.parent().is_some_and(|dir| lower_name(dir) == "users");
-    !is_profile
-        && !PERSONAL_FOLDERS.contains(&lower_name(path).as_str())
-        && PROJECT_FILES.iter().any(|file| path.join(file).exists())
+    may_be_project(path) && PROJECT_FILES.iter().any(|file| path.join(file).exists())
+}
+
+fn has_project_name(entry: &DirEntry) -> bool {
+    let name = entry.file_name();
+    PROJECT_FILES
+        .iter()
+        .any(|file| name.eq_ignore_ascii_case(file))
+}
+
+/// Left out whatever it holds.
+fn is_left_out(path: &Path, metadata: Option<&Metadata>, is_dir: bool) -> bool {
+    lower_name(path).starts_with('.')
+        || metadata.is_some_and(attributes::is_hidden)
+        || (is_dir && is_named_folder(path))
 }
 
 /// Whether a scan leaves out this file or folder found inside a source.
 pub fn is_skipped(path: &Path, metadata: Option<&Metadata>, is_dir: bool) -> bool {
-    lower_name(path).starts_with('.')
-        || metadata.is_some_and(attributes::is_hidden)
-        || (is_dir && (is_named_folder(path) || is_code_project(path)))
+    is_left_out(path, metadata, is_dir) || (is_dir && is_code_project(path))
+}
+
+/// Walks a folder, leaving out what a scan skips and never following links. The
+/// folder given is always walked.
+///
+/// Each folder is listed once. Project files come first in each listing, so a
+/// code project is left before anything else in it is returned. Asking for each
+/// project file by name would take a request each on a network drive.
+pub struct Walk {
+    entries: walkdir::IntoIter,
+}
+
+pub fn walk(root: &Path) -> Walk {
+    let entries = WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_key(|entry| !has_project_name(entry))
+        .into_iter();
+    Walk { entries }
+}
+
+impl Iterator for Walk {
+    type Item = walkdir::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let entry = match self.entries.next()? {
+                Ok(entry) => entry,
+                Err(error) => return Some(Err(error)),
+            };
+            if entry.depth() == 0 {
+                return Some(Ok(entry));
+            }
+            let is_dir = entry.file_type().is_dir();
+            let in_project = entry.depth() > 1
+                && has_project_name(&entry)
+                && entry.path().parent().is_some_and(may_be_project);
+            if in_project {
+                // The first leaves a folder that was just returned; the next
+                // leaves the folder holding it.
+                if is_dir {
+                    self.entries.skip_current_dir();
+                }
+                self.entries.skip_current_dir();
+            } else if is_left_out(entry.path(), entry.metadata().ok().as_ref(), is_dir) {
+                if is_dir {
+                    self.entries.skip_current_dir();
+                }
+            } else {
+                return Some(Ok(entry));
+            }
+        }
+    }
 }
 
 /// Whether scanning `parent` also scans `child`.
@@ -187,6 +259,46 @@ mod tests {
         assert!(!is_code_project(&dir.path().join("Pictures")));
         assert!(!is_code_project(&dir.path().join("Users").join("sam")));
         assert!(!is_code_project(&dir.path().join("photos")));
+    }
+
+    #[test]
+    fn a_walk_leaves_out_whole_code_projects_and_nothing_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            // The chosen folder is walked even with a project file in it.
+            "package.json",
+            "top.jpg",
+            // Files listed both before and after the project file.
+            "site/a.jpg",
+            "site/Package.json",
+            "site/z.jpg",
+            "site/deeper/b.jpg",
+            // A folder marks this project.
+            "repo/.git/config",
+            "repo/c.jpg",
+            "repo/src/d.jpg",
+            "repo-after/e.jpg",
+            "Pictures/package.json",
+            "Pictures/f.jpg",
+            "Pictures/.git/g.jpg",
+            ".hidden/h.jpg",
+            "trip/node_modules/i.jpg",
+            "trip/j.jpg",
+            "zoo/k.jpg",
+        ] {
+            let path = dir.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+
+        let mut found: Vec<String> = walk(dir.path())
+            .map(Result::unwrap)
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "jpg"))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+
+        assert_eq!(found, ["e.jpg", "f.jpg", "j.jpg", "k.jpg", "top.jpg"]);
     }
 
     #[test]

@@ -115,6 +115,42 @@ CREATE TABLE servers (
 PRAGMA user_version = 5;
 ";
 
+/// Version 6 saves fingerprints, so a file is read once while it stays the
+/// same, and the user's choices for a migration.
+const TO_VERSION_6: &str = "
+CREATE TABLE prints (
+  volume TEXT NOT NULL,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  modified INTEGER NOT NULL,
+  sample BLOB NOT NULL,
+  whole BLOB,
+  PRIMARY KEY (volume, path)
+);
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+PRAGMA user_version = 6;
+";
+
+/// One file of a library item.
+pub struct ItemPart {
+    pub item: i64,
+    pub source: i64,
+    pub stream: bool,
+    /// The item's name.
+    pub name: String,
+    pub path: PathBuf,
+    pub volume: String,
+    pub size: i64,
+    pub modified: i64,
+    pub cloud: bool,
+}
+
+/// A sample fingerprint and, if the whole file has been read, a full one.
+pub type Print = ([u8; 32], Option<[u8; 32]>);
+
 /// Files that are items of their own: not part of a stream, and either a
 /// stream's item or something that can be opened by itself.
 const SHOWN: &str = "f.part_of IS NULL AND (f.stream IS NOT NULL OR (f.kind != 3 AND f.piece = 0))";
@@ -274,6 +310,9 @@ impl Index {
         }
         if version < 5 {
             conn.execute_batch(&format!("BEGIN; {TO_VERSION_5} COMMIT;"))?;
+        }
+        if version < 6 {
+            conn.execute_batch(&format!("BEGIN; {TO_VERSION_6} COMMIT;"))?;
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
@@ -484,6 +523,84 @@ impl Index {
                 })
             })?
             .collect()
+    }
+
+    /// Every item's files, an item's own file first.
+    pub fn library_parts(&self) -> rusqlite::Result<Vec<ItemPart>> {
+        self.conn
+            .prepare(&format!(
+                "SELECT i.id, f.source_id, i.stream IS NOT NULL, COALESCE(i.title, i.name),
+                   f.path, f.volume, f.size, f.modified, f.cloud
+                 FROM (SELECT * FROM files f WHERE {SHOWN}) i
+                 JOIN files f ON f.id = i.id OR f.part_of = i.id
+                 ORDER BY i.id, f.id != i.id, f.path",
+            ))?
+            .query_map([], |row| {
+                Ok(ItemPart {
+                    item: row.get(0)?,
+                    source: row.get(1)?,
+                    stream: row.get(2)?,
+                    name: row.get(3)?,
+                    path: PathBuf::from(row.get::<_, String>(4)?),
+                    volume: row.get(5)?,
+                    size: row.get(6)?,
+                    modified: row.get(7)?,
+                    cloud: row.get(8)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// The saved fingerprints of a file that still has this size and date.
+    pub fn print(
+        &self,
+        volume: &str,
+        path: &str,
+        size: u64,
+        modified: i64,
+    ) -> rusqlite::Result<Option<Print>> {
+        self.conn
+            .prepare_cached(
+                "SELECT sample, whole FROM prints
+                 WHERE volume = ?1 AND path = ?2 AND size = ?3 AND modified = ?4",
+            )?
+            .query_row(params![volume, path, size as i64, modified], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+    }
+
+    pub fn save_print(
+        &self,
+        volume: &str,
+        path: &str,
+        size: u64,
+        modified: i64,
+        (sample, whole): Print,
+    ) -> rusqlite::Result<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO prints (volume, path, size, modified, sample, whole)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![volume, path, size as i64, modified, sample, whole])?;
+        Ok(())
+    }
+
+    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            [key, value],
+        )?;
+        Ok(())
     }
 
     pub fn servers(&self) -> rusqlite::Result<Vec<Login>> {

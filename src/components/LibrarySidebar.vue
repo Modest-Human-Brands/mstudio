@@ -34,10 +34,29 @@ async function remove(id: number) {
 
 <template>
   <nav class="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-line p-3">
-    <div class="flex h-8 shrink-0 items-center gap-2 rounded-lg bg-field pr-3 pl-2 text-title">
-      <AppIcon name="library" class="size-4" />
-      <span class="grow font-medium">All media</span>
-      <span class="text-xs text-muted">{{ formatCount(library.media.length) }}</span>
+    <div class="flex shrink-0 flex-col gap-0.5">
+      <button
+        type="button"
+        class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
+        :class="{ 'bg-field': library.screen === 'library' }"
+        :aria-current="library.screen === 'library' ? 'page' : undefined"
+        @click="library.screen = 'library'"
+      >
+        <AppIcon name="library" class="size-4" />
+        <span class="grow font-medium">All media</span>
+        <span class="text-xs text-muted">{{ formatCount(library.media.length) }}</span>
+      </button>
+      <button
+        v-if="library.sources.length"
+        type="button"
+        class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
+        :class="{ 'bg-field': library.screen === 'migration' }"
+        :aria-current="library.screen === 'migration' ? 'page' : undefined"
+        @click="library.screen = 'migration'"
+      >
+        <AppIcon name="duplicates" class="size-4" />
+        <span class="grow font-medium">Duplicates &amp; move</span>
+      </button>
     </div>
 
     <section class="flex flex-col gap-0.5">

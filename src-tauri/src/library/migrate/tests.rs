@@ -1,0 +1,223 @@
+use std::fs;
+
+use super::*;
+use crate::library::scan;
+
+fn write(folder: &Path, name: &str, contents: &[u8]) {
+    let path = folder.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+fn big(byte: u8, middle: u8) -> Vec<u8> {
+    let mut contents = vec![byte; 300 * 1024];
+    contents[150 * 1024] = middle;
+    contents
+}
+
+/// Every file's name, size and date, to show that nothing was changed.
+fn listing(folder: &Path) -> Vec<String> {
+    let mut found: Vec<String> = walkdir::WalkDir::new(folder)
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            format!(
+                "{} {} {:?}",
+                entry.path().display(),
+                metadata.len(),
+                metadata.is_file().then(|| metadata.modified().unwrap())
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn library(folder: &Path) -> Library {
+    Library {
+        index: Mutex::new(Index::in_memory().unwrap()),
+        queue: Mutex::default(),
+        changed: Condvar::new(),
+        picked: Mutex::default(),
+        offline: Mutex::default(),
+        preparing: Mutex::default(),
+        servers: crate::library::servers::Servers::new("mstudio-unit-test"),
+        migration: Migration::default(),
+        opened: Mutex::default(),
+        paused_marker: folder.join("paused"),
+        thumbnails: folder.join("thumbnails"),
+    }
+}
+
+fn scan_into(library: &Library, folder: &Path) {
+    let id = {
+        let mut index = library.index.lock().unwrap();
+        match index.add_source(folder).unwrap() {
+            crate::library::db::AddSource::Added { id, .. } => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    scan::scan_source(&library.index, id, folder, 1, &(), |_| {}).unwrap();
+}
+
+fn check(library: &Library) -> Plan {
+    library.migration.reset();
+    let report = || {};
+    let run = Run {
+        library,
+        number: library.migration.lock().run,
+        report: &report,
+        reported: Mutex::new(Instant::now()),
+    };
+    assert_eq!(check_all(&run, &HashSet::new()), Ok(true));
+    let settings = load_settings(&library.index.lock().unwrap());
+    let progress = library.migration.lock();
+    plan::plan(progress.check.as_ref().unwrap(), &settings)
+}
+
+#[test]
+fn plans_a_move_from_two_sources_without_changing_any_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let [first, second, destination] = ["first", "second", "to"].map(|name| root.join(name));
+    // On both sources.
+    write(&first, "trip/clip.mp4", &big(1, 1));
+    write(&second, "trip/clip copy.mp4", &big(1, 1));
+    // The same size and ends, but a different middle: not a duplicate.
+    write(&first, "a.wav", &big(2, 3));
+    write(&second, "b.wav", &big(2, 4));
+    // Already in the destination, under another name.
+    write(&first, "song.mp3", b"the same song");
+    write(&destination, "old/tune.mp3", b"the same song");
+    // A different file where another would go.
+    write(&second, "photo.jpg", b"new picture");
+    write(&destination, "photo.jpg", b"another one, longer");
+
+    let library = library(temp.path());
+    scan_into(&library, &first);
+    scan_into(&library, &second);
+    save_settings(
+        &library.index.lock().unwrap(),
+        &Settings {
+            destination: Some(destination.clone()),
+            volume: drives::volume_of(&destination.to_string_lossy()),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let before = listing(&root);
+
+    let found = check(&library);
+
+    assert_eq!(listing(&root), before);
+    assert!(found.groups.iter().all(|group| group.confirmed));
+    let names: Vec<_> = found.groups.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(names, ["clip.mp4", "song.mp3"]);
+    assert!(found.groups[1].in_destination);
+    let summary = &found.summary;
+    assert_eq!(summary.items.count, 6);
+    // One clip, both different sounds and the new photo.
+    assert_eq!(summary.to_copy.count, 4);
+    assert_eq!(summary.already.count, 1);
+    assert_eq!(summary.avoided.bytes, 300 * 1024);
+    assert_eq!(summary.unchecked, 0);
+    assert_eq!(found.renames.len(), 1);
+    assert!(found.renames[0].to.ends_with("photo (2).jpg"));
+
+    // A second check uses the saved fingerprints and says the same.
+    assert_eq!(check(&library).summary.to_copy, found.summary.to_copy);
+}
+
+#[test]
+fn a_source_inside_the_destination_is_never_matched_against_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("to");
+    let inside = destination.join("camera");
+    let outside = temp.path().join("card");
+    write(&inside, "a.jpg", b"only copy in the destination");
+    write(&outside, "b.jpg", b"something else entirely");
+
+    let library = library(temp.path());
+    scan_into(&library, &inside);
+    scan_into(&library, &outside);
+    save_settings(
+        &library.index.lock().unwrap(),
+        &Settings {
+            destination: Some(destination.clone()),
+            volume: drives::volume_of(&destination.to_string_lossy()),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+
+    let found = check(&library);
+
+    assert!(found.groups.is_empty());
+    assert_eq!(found.summary.items.count, 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_second_name_of_one_file_is_not_a_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("from");
+    let destination = temp.path().join("to");
+    write(&source, "a.jpg", b"one file with two names");
+    fs::create_dir_all(&destination).unwrap();
+    fs::hard_link(source.join("a.jpg"), destination.join("a.jpg")).unwrap();
+
+    let library = library(temp.path());
+    scan_into(&library, &source);
+    save_settings(
+        &library.index.lock().unwrap(),
+        &Settings {
+            destination: Some(destination.clone()),
+            volume: drives::volume_of(&destination.to_string_lossy()),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+
+    let found = check(&library);
+
+    // Moving it must never remove the destination's only copy.
+    assert!(found.groups.is_empty());
+    assert_eq!(found.summary.items.count, 0);
+    assert_eq!(
+        library
+            .migration
+            .lock()
+            .check
+            .as_ref()
+            .unwrap()
+            .aliases
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn background_thumbnails_wait_until_no_scan_is_running() {
+    let temp = tempfile::tempdir().unwrap();
+    let library = Arc::new(library(temp.path()));
+    library.queue.lock().unwrap().running = true;
+    let (done, finished) = std::sync::mpsc::channel();
+    let waiting = library.clone();
+    std::thread::spawn(move || {
+        waiting.wait_to_prepare();
+        done.send(()).unwrap();
+    });
+
+    assert!(finished.recv_timeout(Duration::from_millis(100)).is_err());
+    library.queue.lock().unwrap().running = false;
+    library.changed.notify_all();
+
+    assert!(finished.recv_timeout(Duration::from_secs(5)).is_ok());
+}
+
+#[test]
+fn is_within_ignores_letter_case_and_needs_whole_names() {
+    assert!(is_within(Path::new("/a/Photos"), Path::new("/A/photos/x")));
+    assert!(!is_within(Path::new("/a/photos"), Path::new("/a/photos2")));
+}

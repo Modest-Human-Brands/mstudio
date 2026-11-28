@@ -32,8 +32,13 @@ pub fn thumbnail(_: &Path, _size: u32) -> Result<RgbaImage, String> {
     Err("videos and HEIC photos need Windows".into())
 }
 
+#[cfg(not(windows))]
+pub fn reveal(_: &Path) -> Result<(), String> {
+    Err("showing a file in its folder needs Windows".into())
+}
+
 #[cfg(windows)]
-pub use windows_codecs::{details, thumbnail};
+pub use windows_codecs::{details, reveal, thumbnail};
 
 #[cfg(windows)]
 mod windows_codecs {
@@ -55,7 +60,7 @@ mod windows_codecs {
         PropVariantToFileTime, PropVariantToUInt64,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
     use windows::Win32::System::Variant::PSTF_UTC;
     use windows::Win32::UI::Shell::PropertiesSystem::{
@@ -63,7 +68,8 @@ mod windows_codecs {
     };
     use windows::Win32::UI::Shell::{
         ISharedBitmap, IShellItem, IThumbnailCache, LocalThumbnailCache,
-        SHCreateItemFromParsingName, WTS_ALPHATYPE, WTS_EXTRACTDONOTCACHE, WTSAT_ARGB,
+        SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, WTS_ALPHATYPE,
+        WTS_EXTRACTDONOTCACHE, WTSAT_ARGB,
     };
     use windows::core::PCWSTR;
 
@@ -109,6 +115,21 @@ mod windows_codecs {
         let ticks = (i64::from(local.dwHighDateTime) << 32) | i64::from(local.dwLowDateTime);
         // Cameras that never had their clock set report 1904 or earlier.
         (ticks > EPOCH).then(|| (ticks - EPOCH) / 10_000)
+    }
+
+    /// Opens File Explorer on the file's folder with the file selected.
+    pub fn reveal(path: &Path) -> Result<(), String> {
+        start_com();
+        let name = wide(path);
+        let mut list = std::ptr::null_mut();
+        // SAFETY: `name` ends in zero; `list` receives memory that is freed below.
+        unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut list, 0, None) }
+            .map_err(|_| "The file could not be found. Is its drive connected?".to_string())?;
+        // SAFETY: `list` came from the call above and names one file.
+        let opened = unsafe { SHOpenFolderAndSelectItems(list, None, 0) };
+        // SAFETY: Windows allocated `list`, and nothing uses it after this.
+        unsafe { CoTaskMemFree(Some(list.cast_const().cast())) };
+        opened.map_err(|error| error.message())
     }
 
     pub fn details(path: &Path, video: bool) -> Details {

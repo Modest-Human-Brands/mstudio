@@ -27,6 +27,16 @@ pub fn run() {
             library::servers::smb_discover,
             library::servers::smb_connect,
             library::servers::smb_add_shares,
+            library::migrate::migrate_setup,
+            library::migrate::migrate_pick_destination,
+            library::migrate::migrate_set_sources,
+            library::migrate::migrate_start,
+            library::migrate::migrate_stop,
+            library::migrate::migrate_pause,
+            library::migrate::migrate_view,
+            library::migrate::migrate_choose,
+            library::migrate::migrate_keep,
+            library::migrate::migrate_reveal,
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

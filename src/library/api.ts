@@ -115,6 +115,29 @@ export interface ScanEvent {
   skipped: number
   done: boolean
   error: string | null
+  /** For a scan that reached its end. */
+  times: ScanTimes | null
+}
+
+/** Files whose details were read. Several are read at once. */
+export interface Reads {
+  count: number
+  /** Milliseconds, added up over all of them. */
+  time: number
+}
+
+/** Where a scan spent its time, in milliseconds, leaving out pauses. */
+export interface ScanTimes {
+  total: number
+  folders: number
+  listing: number
+  details: number
+  photos: Reads
+  videos: Reads
+  sounds: Reads
+  streamFiles: Reads
+  database: number
+  grouping: number
 }
 
 export const getSnapshot = () => invoke<Snapshot>('library_snapshot')

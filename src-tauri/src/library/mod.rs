@@ -6,6 +6,7 @@ mod db;
 mod drives;
 mod locations;
 mod media;
+pub mod migrate;
 mod prepare;
 mod presence;
 mod preview;
@@ -55,6 +56,7 @@ pub struct Library {
     offline: Mutex<HashSet<i64>>,
     preparing: Mutex<prepare::Preparing>,
     servers: servers::Servers,
+    migration: migrate::Migration,
     /// The item open in the viewer, the only one whose files are served.
     opened: Mutex<Option<preview::Opened>>,
     paused_marker: PathBuf,
@@ -78,12 +80,14 @@ impl Library {
         }
     }
 
-    /// Pausing also holds back thumbnails being made in the background.
-    fn wait_while_paused(&self) {
+    /// Holds back thumbnails being made in the background while scans are
+    /// paused, running or waiting: they would compete with a scan for the file
+    /// threads and, on a network share, for the connection.
+    fn wait_to_prepare(&self) {
         let queue = self.queue.lock().expect("scan queue lock");
         drop(
             self.changed
-                .wait_while(queue, |queue| queue.paused)
+                .wait_while(queue, |queue| queue.paused || queue.running)
                 .expect("scan queue lock"),
         );
     }
@@ -255,6 +259,8 @@ struct ScanEvent {
     skipped: u64,
     done: bool,
     error: Option<String>,
+    /// For a scan that reached its end.
+    times: Option<scan::Times>,
 }
 
 #[derive(Serialize)]
@@ -296,6 +302,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         offline: Mutex::default(),
         preparing: Mutex::default(),
         servers: servers::Servers::new(&app.config().identifier),
+        migration: migrate::Migration::default(),
         opened: Mutex::default(),
         paused_marker,
         thumbnails,
@@ -347,6 +354,7 @@ fn run_queue(app: &AppHandle, library: &Library) {
                 Some(id) => id,
                 None => {
                     queue.running = false;
+                    library.changed.notify_all();
                     return;
                 }
             }
@@ -378,14 +386,22 @@ fn run_queue(app: &AppHandle, library: &Library) {
             &control,
             |count| {
                 found = count;
-                emit(app, source_id, count, 0, false, None);
+                report(app, ScanEvent::progress(source_id, count));
             },
         );
         library.queue.lock().expect("scan queue lock").current = None;
         match result {
             Ok(outcome) => {
                 thumbnail::forget(&library.thumbnails, &outcome.removed);
-                emit(app, source_id, outcome.found, outcome.skipped, true, None);
+                report(
+                    app,
+                    ScanEvent {
+                        skipped: outcome.skipped,
+                        done: true,
+                        times: (!outcome.cancelled).then_some(outcome.times),
+                        ..ScanEvent::progress(source_id, outcome.found)
+                    },
+                );
                 if !outcome.cancelled {
                     prepare::enqueue(app, source_id);
                 }
@@ -399,27 +415,33 @@ fn run_queue(app: &AppHandle, library: &Library) {
                 let offline = library.offline.lock().expect("offline sources lock");
                 let error = (!offline.contains(&source_id)).then_some(error);
                 drop(offline);
-                emit(app, source_id, found, 0, true, error);
+                report(
+                    app,
+                    ScanEvent {
+                        done: true,
+                        error,
+                        ..ScanEvent::progress(source_id, found)
+                    },
+                );
             }
         }
     }
 }
 
-fn emit(
-    app: &AppHandle,
-    source_id: i64,
-    found: u64,
-    skipped: u64,
-    done: bool,
-    error: Option<String>,
-) {
-    let event = ScanEvent {
-        source_id,
-        found,
-        skipped,
-        done,
-        error,
-    };
+impl ScanEvent {
+    fn progress(source_id: i64, found: u64) -> Self {
+        Self {
+            source_id,
+            found,
+            skipped: 0,
+            done: false,
+            error: None,
+            times: None,
+        }
+    }
+}
+
+fn report(app: &AppHandle, event: ScanEvent) {
     if let Err(error) = app.emit(PROGRESS_EVENT, event) {
         log::warn!("could not report scan progress: {error}");
     }
@@ -580,6 +602,7 @@ pub async fn library_scan(
     }
     thumbnail::forget(&library.thumbnails, &scope.forgotten_files);
     library.servers.remember(&library.index);
+    library.migration.reset();
     library.picked.lock().expect("picked folders lock").clear();
     library.set_paused(false);
     for id in scope.scan {
@@ -651,6 +674,7 @@ pub async fn library_remove_source(id: i64, library: Shared<'_>) -> Result<(), S
         .map_err(message)?;
     thumbnail::forget(&library.thumbnails, &files);
     library.servers.remember(&library.index);
+    library.migration.reset();
     Ok(())
 }
 
