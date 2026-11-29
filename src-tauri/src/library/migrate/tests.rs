@@ -44,6 +44,7 @@ fn library(folder: &Path) -> Library {
         preparing: Mutex::default(),
         servers: crate::library::servers::Servers::new("mstudio-unit-test"),
         migration: Migration::default(),
+        duplicates: Migration::default(),
         opened: Mutex::default(),
         paused_marker: folder.join("paused"),
         thumbnails: folder.join("thumbnails"),
@@ -62,17 +63,22 @@ fn scan_into(library: &Library, folder: &Path) {
 }
 
 fn check(library: &Library) -> Plan {
-    library.migration.reset();
+    check_as(library, Flow::Migration)
+}
+
+fn check_as(library: &Library, flow: Flow) -> Plan {
+    library.check_of(flow).reset();
     let report = || {};
     let run = Run {
         library,
-        number: library.migration.lock().run,
+        flow,
+        number: library.check_of(flow).lock().run,
         report: &report,
         reported: Mutex::new(Instant::now()),
     };
     assert_eq!(check_all(&run, &HashSet::new()), Ok(true));
-    let settings = load_settings(&library.index.lock().unwrap());
-    let progress = library.migration.lock();
+    let settings = view_settings(library, flow).unwrap();
+    let progress = library.check_of(flow).lock();
     plan::plan(progress.check.as_ref().unwrap(), &settings)
 }
 
@@ -99,6 +105,7 @@ fn plans_a_move_from_two_sources_without_changing_any_file() {
     scan_into(&library, &second);
     save_settings(
         &library.index.lock().unwrap(),
+        Flow::Migration,
         &Settings {
             destination: Some(destination.clone()),
             volume: drives::volume_of(&destination.to_string_lossy()),
@@ -130,6 +137,44 @@ fn plans_a_move_from_two_sources_without_changing_any_file() {
 }
 
 #[test]
+fn finds_duplicates_among_the_sources_without_a_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    let [first, second] = ["first", "second"].map(|name| root.join(name));
+    write(&first, "trip/clip (1).mp4", &big(1, 1));
+    write(&second, "trip/clip.mp4", &big(1, 1));
+    write(&second, "only.mp3", b"a single copy");
+
+    let library = library(temp.path());
+    scan_into(&library, &first);
+    scan_into(&library, &second);
+    // A saved migration destination has no part in it.
+    save_settings(
+        &library.index.lock().unwrap(),
+        Flow::Migration,
+        &Settings {
+            destination: Some(second.clone()),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
+    let before = listing(&root);
+
+    let found = check_as(&library, Flow::Duplicates);
+
+    assert_eq!(listing(&root), before);
+    assert_eq!(found.groups.len(), 1);
+    assert!(found.groups[0].confirmed && !found.groups[0].in_destination);
+    assert_eq!(found.groups[0].saves, 300 * 1024);
+    // Nothing reordered yet, so the source shown first is preferred over the
+    // cleaner name.
+    assert_eq!(found.groups[0].copies[0].name, "clip (1).mp4");
+    assert!(found.groups[0].copies[0].suggested);
+    // Each flow keeps its own results.
+    assert!(library.migration.lock().check.is_none());
+}
+
+#[test]
 fn a_source_inside_the_destination_is_never_matched_against_itself() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("to");
@@ -143,6 +188,7 @@ fn a_source_inside_the_destination_is_never_matched_against_itself() {
     scan_into(&library, &outside);
     save_settings(
         &library.index.lock().unwrap(),
+        Flow::Migration,
         &Settings {
             destination: Some(destination.clone()),
             volume: drives::volume_of(&destination.to_string_lossy()),
@@ -171,6 +217,7 @@ fn a_second_name_of_one_file_is_not_a_copy() {
     scan_into(&library, &source);
     save_settings(
         &library.index.lock().unwrap(),
+        Flow::Migration,
         &Settings {
             destination: Some(destination.clone()),
             volume: drives::volume_of(&destination.to_string_lossy()),

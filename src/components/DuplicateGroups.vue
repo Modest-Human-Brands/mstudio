@@ -2,17 +2,18 @@
 import { computed, ref, watch } from 'vue'
 import { useVirtualList } from '@vueuse/core'
 
-import type { Copy, Group } from '@/library/migration'
+import type { Copy, Flow, Group } from '@/library/migration'
 import { formatBytes, formatCount, formatDate, sourceName } from '@/library/format'
 import { thumbnailKey } from '@/library/thumbnailQueue'
 import { useLibraryStore } from '@/stores/library'
-import { useMigrationStore } from '@/stores/migration'
+import { useCheckStore } from '@/stores/migration'
 import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{ groups: Group[] }>()
+const props = defineProps<{ groups: Group[]; flow: Flow }>()
+const removing = computed(() => props.flow === 'duplicates')
 
 const library = useLibraryStore()
-const migration = useMigrationStore()
+const store = useCheckStore(props.flow)
 
 const ROW = 56
 const { list, containerProps, wrapperProps } = useVirtualList(
@@ -78,7 +79,9 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
             </span>
             <span class="flex w-full gap-2 text-xs text-muted">
               <span class="min-w-0 grow truncate">{{ describe(group) }}</span>
-              <span v-if="group.saves" class="shrink-0">saves {{ formatBytes(group.saves) }}</span>
+              <span v-if="group.saves" class="shrink-0">
+                {{ removing ? 'extra' : 'saves' }} {{ formatBytes(group.saves) }}
+              </span>
             </span>
           </button>
         </li>
@@ -97,7 +100,10 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
         />
       </div>
       <p class="text-xs text-muted">
-        <template v-if="selected.inDestination">
+        <template v-if="removing">
+          {{ selected.copies.length }} copies. Nothing is removed.
+        </template>
+        <template v-else-if="selected.inDestination">
           The destination already has this. Nothing needs to be sent.
         </template>
         <template v-else>One copy goes to the destination.</template>
@@ -118,7 +124,7 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
           <p class="truncate text-xs text-muted" :title="copy.folder">{{ copy.folder }}</p>
           <p class="flex flex-wrap gap-x-3 text-xs text-muted">
             <span>{{ formatDate(copy.modified) }}</span>
-            <span v-if="copy.suggested">Suggested</span>
+            <span v-if="copy.suggested">{{ removing ? 'Suggested to keep' : 'Suggested' }}</span>
             <span v-if="!copy.online" class="text-warning">Offline · not rechecked</span>
           </p>
           <p v-for="address in copy.also" :key="address" class="text-xs break-all text-muted">
@@ -130,7 +136,7 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
           </p>
           <div class="mt-1 flex items-center gap-4 text-xs">
             <label
-              v-if="copy.source !== null && !selected.inDestination"
+              v-if="!removing && copy.source !== null && !selected.inDestination"
               class="flex cursor-pointer items-center gap-1.5"
             >
               <input
@@ -138,16 +144,19 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
                 class="accent-accent"
                 :name="`take-${selected.key}`"
                 :checked="copy.chosen"
-                @change="migration.choose(copy.key)"
+                @change="store.choose(copy.key)"
               />
               Send this copy
             </label>
-            <label v-if="copy.source !== null" class="flex cursor-pointer items-center gap-1.5">
+            <label
+              v-if="!removing && copy.source !== null"
+              class="flex cursor-pointer items-center gap-1.5"
+            >
               <input
                 type="checkbox"
                 class="accent-accent"
                 :checked="copy.kept"
-                @change="migration.keep(copy.key, checked($event))"
+                @change="store.keep(copy.key, checked($event))"
               />
               Leave original in place
             </label>
@@ -155,7 +164,7 @@ const checked = (event: Event) => (event.target as HTMLInputElement).checked
               type="button"
               class="ml-auto cursor-pointer font-medium text-title enabled:hover:underline disabled:cursor-default disabled:opacity-40"
               :disabled="!copy.online"
-              @click="migration.reveal(copy.key)"
+              @click="store.reveal(copy.key)"
             >
               Show in folder
             </button>

@@ -3,11 +3,9 @@ import { computed, onMounted, ref, shallowRef, useTemplateRef } from 'vue'
 import { onKeyStroke, useEventListener } from '@vueuse/core'
 
 import * as api from '@/library/api'
-import { formatBytes } from '@/library/format'
 import { canTick, includedIn, removals, startsTicked, summary } from '@/library/scope'
 import { useLibraryStore } from '@/stores/library'
-import AppIcon from './AppIcon.vue'
-import ServerDialog from './ServerDialog.vue'
+import LocationList from './LocationList.vue'
 
 const props = defineProps<{ mode: 'first' | 'edit' }>()
 const emit = defineEmits<{ cancel: [] }>()
@@ -43,42 +41,11 @@ async function load() {
   }
 }
 
-const titles = {
-  internal: 'Internal drives',
-  external: 'External drives and cards',
-  network: 'Network storage (NAS)',
-  folder: 'Folders',
-}
-const hints: Partial<Record<api.Location['group'], string>> = {
-  external: 'No external drive or card is connected.',
-  network: 'No server is added and no network drive is mapped.',
-}
-const actions: Partial<Record<api.Location['group'], { label: string; run: () => unknown }>> = {
-  network: { label: '+ Connect to a server', run: () => (connecting.value = true) },
-  folder: { label: '+ Add folder', run: addFolder },
-}
-
-const groups = computed(() => {
-  const all = locations.value ?? []
-  const hasDrives = all.some(
-    (location) => location.group === 'internal' || location.group === 'external',
-  )
-  return (Object.keys(titles) as api.Location['group'][])
-    .map((id) => ({ id, rows: all.filter((location) => location.group === id) }))
-    .filter(({ id, rows }) => rows.length || actions[id] || (hasDrives && hints[id]))
-})
-
 const removed = computed(() => removals(locations.value ?? [], ticked.value))
 const canConfirm = computed(
   () =>
     !busy.value && (ticked.value.size > 0 || (props.mode === 'edit' && removed.value.length > 0)),
 )
-
-function icon(location: api.Location) {
-  if (location.group === 'folder') return 'folder'
-  if (location.group === 'network') return 'server'
-  return location.removable ? 'camera' : 'server'
-}
 
 function detail(location: api.Location) {
   const parent = includedIn(location, ticked.value)
@@ -91,16 +58,6 @@ function toggle(id: string) {
   if (!ticked.value.delete(id)) ticked.value.add(id)
 }
 
-async function addFolder() {
-  error.value = null
-  try {
-    const path = await api.pickFolder()
-    if (path !== null) await tick([path])
-  } catch (reason) {
-    error.value = String(reason)
-  }
-}
-
 /** Reloads the list and ticks what was just added. */
 async function tick(paths: string[]) {
   await load()
@@ -108,11 +65,6 @@ async function tick(paths: string[]) {
     const added = locations.value?.find((other) => other.path === path && other.available)
     if (added) ticked.value.add(added.id)
   }
-}
-
-function addShares(paths: string[]) {
-  connecting.value = false
-  return tick(paths)
 }
 
 async function confirm() {
@@ -154,72 +106,16 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
       </p>
     </header>
 
-    <div class="min-h-0 overflow-y-auto rounded-xl border border-line bg-raised p-2">
-      <p v-if="!locations" class="px-3 py-2 text-muted">Looking for drives…</p>
-      <template v-else>
-        <fieldset v-for="group in groups" :key="group.id" class="flex flex-col gap-0.5">
-          <legend class="w-full px-3 pt-2 pb-1 text-xs text-muted">{{ titles[group.id] }}</legend>
-
-          <label
-            v-for="location in group.rows"
-            :key="location.id"
-            class="flex h-12 shrink-0 cursor-pointer items-center gap-3 rounded-lg border px-3 has-disabled:cursor-default has-disabled:opacity-60 has-focus-visible:outline-2 has-focus-visible:outline-accent"
-            :class="
-              ticked.has(location.id)
-                ? 'border-accent bg-accent/25'
-                : 'border-transparent hover:bg-field'
-            "
-            :title="location.path"
-          >
-            <input
-              type="checkbox"
-              class="sr-only"
-              :checked="ticked.has(location.id)"
-              :disabled="!canTick(location)"
-              @change="toggle(location.id)"
-            />
-            <span
-              class="flex size-5 shrink-0 items-center justify-center rounded-md border"
-              :class="ticked.has(location.id) ? 'border-accent bg-accent' : 'border-line bg-field'"
-              aria-hidden="true"
-            >
-              <svg
-                v-if="ticked.has(location.id)"
-                viewBox="0 0 14 14"
-                class="size-3.5"
-                fill="none"
-                stroke="white"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M3.5 7.2L6 9.6L10.5 4.4" />
-              </svg>
-            </span>
-            <AppIcon :name="icon(location)" class="size-5 shrink-0 text-title" />
-            <span class="flex min-w-0 grow flex-col">
-              <span class="truncate font-medium">{{ location.name }}</span>
-              <span class="truncate text-xs text-muted">{{ detail(location) }}</span>
-            </span>
-            <span v-if="location.used !== null" class="shrink-0 text-xs text-muted">
-              {{ formatBytes(location.used) }} used
-            </span>
-          </label>
-
-          <p v-if="!group.rows.length && hints[group.id]" class="px-3 py-1 text-xs text-muted">
-            {{ hints[group.id] }}
-          </p>
-          <button
-            v-if="actions[group.id]"
-            type="button"
-            :class="[button, 'self-start text-muted hover:bg-field hover:text-title']"
-            @click="actions[group.id]!.run()"
-          >
-            {{ actions[group.id]!.label }}
-          </button>
-        </fieldset>
-      </template>
-    </div>
+    <LocationList
+      v-model:connecting="connecting"
+      :locations="locations"
+      :selected="(location) => ticked.has(location.id)"
+      :disabled="(location) => !canTick(location)"
+      :detail="detail"
+      @pick="toggle"
+      @added="tick"
+      @error="error = $event"
+    />
 
     <p v-if="error" role="alert" class="rounded-lg border border-error px-4 py-2 break-words">
       {{ error }}
@@ -249,7 +145,5 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
         {{ mode === 'first' ? 'Start scan' : 'Save and rescan' }}
       </button>
     </footer>
-
-    <ServerDialog v-if="connecting" @close="connecting = false" @added="addShares" />
   </div>
 </template>

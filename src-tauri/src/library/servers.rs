@@ -1,7 +1,7 @@
 //! Signing in to servers, remembering the sign-in and reconnecting.
 //!
-//! A password is saved only once one of its server's shares is in the library,
-//! and is removed with the last of them.
+//! A password is saved only once one of its server's shares is in the library
+//! or is the migration's destination, and is removed once neither is so.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -13,7 +13,7 @@ use tauri::{AppHandle, State};
 
 use super::db::{Index, Login, Target};
 use super::smb::{self, Failure, Found, Vault};
-use super::{Library, check_sources, drives, real_path};
+use super::{Library, check_sources, drives, migrate, real_path};
 
 const SEARCH_FOR: Duration = Duration::from_secs(3);
 
@@ -31,12 +31,15 @@ pub struct Servers {
     refused: Mutex<HashSet<String>>,
 }
 
-/// The servers that have a share in the library.
+/// The servers that have a share in the library, and the destination's.
 fn in_use(index: &Index) -> rusqlite::Result<HashSet<String>> {
+    let destination =
+        migrate::destination_of(index).and_then(|folder| smb::host_of(&folder.to_string_lossy()));
     Ok(index
         .sources()?
         .iter()
         .filter_map(|source| smb::host_of(&source.path))
+        .chain(destination)
         .collect())
 }
 
@@ -315,6 +318,14 @@ mod tests {
         index.add_source(r"\\nas\music").unwrap();
         index.add_source("/home/pictures").unwrap();
         assert_eq!(in_use(&index).unwrap(), HashSet::from(["nas".to_string()]));
+        // The destination may be on a server that holds no source.
+        index
+            .set_setting("migration", r#"{"destination":"\\\\Backup\\all"}"#)
+            .unwrap();
+        assert_eq!(
+            in_use(&index).unwrap(),
+            HashSet::from(["nas".to_string(), "backup".to_string()])
+        );
 
         let mut login = Login {
             host: "nas".into(),

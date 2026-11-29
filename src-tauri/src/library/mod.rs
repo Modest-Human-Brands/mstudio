@@ -57,6 +57,7 @@ pub struct Library {
     preparing: Mutex<prepare::Preparing>,
     servers: servers::Servers,
     migration: migrate::Migration,
+    duplicates: migrate::Migration,
     /// The item open in the viewer, the only one whose files are served.
     opened: Mutex<Option<preview::Opened>>,
     paused_marker: PathBuf,
@@ -64,6 +65,19 @@ pub struct Library {
 }
 
 impl Library {
+    fn check_of(&self, flow: migrate::Flow) -> &migrate::Migration {
+        match flow {
+            migrate::Flow::Duplicates => &self.duplicates,
+            migrate::Flow::Migration => &self.migration,
+        }
+    }
+
+    /// Both checks' results stop applying when the library changes.
+    fn reset_checks(&self) {
+        self.duplicates.reset();
+        self.migration.reset();
+    }
+
     fn set_paused(&self, paused: bool) {
         self.queue.lock().expect("scan queue lock").paused = paused;
         self.changed.notify_all();
@@ -303,6 +317,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         preparing: Mutex::default(),
         servers: servers::Servers::new(&app.config().identifier),
         migration: migrate::Migration::default(),
+        duplicates: migrate::Migration::default(),
         opened: Mutex::default(),
         paused_marker,
         thumbnails,
@@ -602,7 +617,7 @@ pub async fn library_scan(
     }
     thumbnail::forget(&library.thumbnails, &scope.forgotten_files);
     library.servers.remember(&library.index);
-    library.migration.reset();
+    library.reset_checks();
     library.picked.lock().expect("picked folders lock").clear();
     library.set_paused(false);
     for id in scope.scan {
@@ -674,7 +689,7 @@ pub async fn library_remove_source(id: i64, library: Shared<'_>) -> Result<(), S
         .map_err(message)?;
     thumbnail::forget(&library.thumbnails, &files);
     library.servers.remember(&library.index);
-    library.migration.reset();
+    library.reset_checks();
     Ok(())
 }
 

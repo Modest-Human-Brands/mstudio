@@ -3,32 +3,26 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import type { Summary } from '@/library/migration'
 import { formatBytes, formatCount } from '@/library/format'
+import { useLibraryStore } from '@/stores/library'
 import { useMigrationStore } from '@/stores/migration'
+import CheckProgress from './CheckProgress.vue'
 import DuplicateGroups from './DuplicateGroups.vue'
 import MigrationSetup from './MigrationSetup.vue'
 
+const library = useLibraryStore()
 const migration = useMigrationStore()
 onMounted(() => migration.open())
+// A changed library has other sources, and its results no longer apply.
+watch(
+  () => [library.pickerOpen, library.sources.map((source) => source.id).join()],
+  () => !library.pickerOpen && migration.open(),
+)
 
 const status = computed(() => migration.progress?.status ?? 'idle')
-const changing = ref(false)
 const hasResults = computed(() => status.value !== 'idle' && status.value !== 'failed')
-const showSetup = computed(() => changing.value || !hasResults.value)
-// A new check shows its progress.
-watch(status, (now) => now === 'checking' && (changing.value = false))
 
 const amount = (count: number, one: string, many = `${one}s`) =>
   `${formatCount(count)} ${count === 1 ? one : many}`
-
-const done = computed(() => {
-  const progress = migration.progress
-  if (!progress?.total) return null
-  const show = progress.bytes ? formatBytes : formatCount
-  return {
-    text: `${show(progress.done)} of ${show(progress.total)}${progress.bytes ? '' : ' files'}`,
-    percent: Math.min(100, (progress.done / progress.total) * 100),
-  }
-})
 
 function space({ free, toCopy }: Summary) {
   if (free === null) return { value: 'Unknown', note: 'free space', short: false }
@@ -86,7 +80,7 @@ const showRenames = ref(false)
   <div class="flex min-h-0 flex-col gap-4 overflow-y-auto p-4 *:shrink-0">
     <header class="flex items-start gap-3">
       <div class="min-w-0 grow">
-        <h1 class="text-lg font-semibold text-title">Duplicates and move</h1>
+        <h1 class="text-lg font-semibold text-title">Migration</h1>
         <p class="text-xs text-muted">
           Preview only: MStudio reads your files. It copies, moves and deletes nothing.
         </p>
@@ -107,30 +101,6 @@ const showRenames = ref(false)
           Stop
         </button>
       </template>
-      <template v-else-if="!showSetup">
-        <button
-          type="button"
-          class="cursor-pointer rounded-lg px-4 py-1.5 font-medium text-title hover:bg-field"
-          @click="changing = true"
-        >
-          Change sources or destination
-        </button>
-        <button
-          type="button"
-          class="cursor-pointer rounded-lg bg-raised px-4 py-1.5 font-medium text-title hover:bg-field"
-          @click="migration.start()"
-        >
-          Check again
-        </button>
-      </template>
-      <button
-        v-else-if="changing && hasResults"
-        type="button"
-        class="cursor-pointer rounded-lg px-4 py-1.5 font-medium text-title hover:bg-field"
-        @click="changing = false"
-      >
-        Back to results
-      </button>
     </header>
 
     <p
@@ -141,21 +111,10 @@ const showRenames = ref(false)
       {{ migration.error ?? migration.progress?.error }}
     </p>
 
-    <MigrationSetup v-if="showSetup" class="w-full max-w-180" />
+    <MigrationSetup flow="migration" />
 
-    <template v-else>
-      <p v-if="migration.setup?.destination" class="truncate text-xs text-muted">
-        Destination: {{ migration.setup.destination }}
-      </p>
-      <div v-if="status === 'checking'" role="status" class="flex flex-col gap-1">
-        <p class="text-title">
-          {{ migration.progress?.paused ? 'Paused · ' : '' }}{{ migration.progress?.stage }}
-          <span v-if="done" class="text-muted">· {{ done.text }}</span>
-        </p>
-        <div class="h-1 overflow-hidden rounded-full bg-field">
-          <div class="h-full bg-accent" :style="{ width: `${done?.percent ?? 0}%` }" />
-        </div>
-      </div>
+    <template v-if="hasResults">
+      <CheckProgress v-if="status === 'checking'" flow="migration" />
       <p v-else-if="status === 'stopped'" role="status" class="text-warning">
         Stopped before the end. Check again to continue; what was read is remembered.
       </p>
@@ -206,6 +165,7 @@ const showRenames = ref(false)
       <DuplicateGroups
         v-if="migration.plan?.groups.length"
         :groups="migration.plan.groups"
+        flow="migration"
         class="min-h-80 grow basis-0"
       />
       <p v-else-if="status === 'done'" class="flex grow items-center justify-center text-muted">

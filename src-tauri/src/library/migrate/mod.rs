@@ -1,6 +1,6 @@
-//! Planning a migration: compares the chosen sources with each other and with
-//! the destination, and reports what a move would do. It only reads. Nothing is
-//! copied, moved or deleted here.
+//! The Duplicates and Migration checks. Both compare the chosen sources with
+//! each other; a migration also compares them with its destination and reports
+//! what a move would do. They only read. Nothing is copied, moved or deleted here.
 
 mod files;
 mod matching;
@@ -13,16 +13,14 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_dialog::DialogExt;
 
 use super::db::{Index, Source};
-use super::{Library, drives, real_path, shell, smb};
+use super::{Library, drives, find_locations, shell, smb};
 use matching::{Hash, Signature};
 use plan::{Check, Found, Part, Plan, Settings, Unit};
 
-const SETTINGS: &str = "migration";
 /// The stage whose progress is counted in bytes rather than files.
 const FULL_STAGE: &str = "Checking matches completely";
 const CHANGED: &str = "migrate://changed";
@@ -38,6 +36,33 @@ static READERS: LazyLock<ThreadPool> = LazyLock::new(|| {
         .build()
         .expect("comparison threads")
 });
+
+/// The two uses of a check. Each keeps its own choices and results.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Flow {
+    /// Copies among the chosen sources, which stay where they are.
+    Duplicates,
+    /// A move of the chosen sources into one destination.
+    Migration,
+}
+
+impl Flow {
+    /// The name of its saved choices.
+    fn setting(self) -> &'static str {
+        match self {
+            Self::Duplicates => "duplicates",
+            Self::Migration => "migration",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Duplicates => Self::Migration,
+            Self::Migration => Self::Duplicates,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,15 +116,20 @@ impl Migration {
 /// One run of a check.
 struct Run<'a> {
     library: &'a Library,
+    flow: Flow,
     number: u64,
     report: &'a (dyn Fn() + Sync),
     reported: Mutex<Instant>,
 }
 
 impl Run<'_> {
+    fn state(&self) -> &Migration {
+        self.library.check_of(self.flow)
+    }
+
     /// Counts work done, waits while paused, and returns false once stopped.
     fn proceed(&self, done: u64) -> bool {
-        let migration = &self.library.migration;
+        let migration = self.state();
         let mut progress = migration.lock();
         if progress.run == self.number {
             progress.done += done;
@@ -122,7 +152,7 @@ impl Run<'_> {
 
     /// Changes the progress of this run, unless it has been stopped.
     fn update(&self, change: impl FnOnce(&mut Progress)) -> bool {
-        let mut progress = self.library.migration.lock();
+        let mut progress = self.state().lock();
         let going = progress.run == self.number;
         if going {
             change(&mut progress);
@@ -141,20 +171,25 @@ impl Run<'_> {
     }
 }
 
-fn load_settings(index: &Index) -> Settings {
+fn load_settings(index: &Index, flow: Flow) -> Settings {
     index
-        .setting(SETTINGS)
+        .setting(flow.setting())
         .ok()
         .flatten()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-fn save_settings(index: &Index, settings: &Settings) -> Result<(), String> {
+fn save_settings(index: &Index, flow: Flow, settings: &Settings) -> Result<(), String> {
     let text = serde_json::to_string(settings).map_err(|error| error.to_string())?;
     index
-        .set_setting(SETTINGS, &text)
+        .set_setting(flow.setting(), &text)
         .map_err(|error| error.to_string())
+}
+
+/// The saved destination folder.
+pub(super) fn destination_of(index: &Index) -> Option<PathBuf> {
+    load_settings(index, Flow::Migration).destination
 }
 
 /// True if `path` is the folder or inside it, in any letter case.
@@ -186,12 +221,12 @@ fn ordered(mut sources: Vec<Source>, order: &[i64]) -> Vec<Source> {
     sources
 }
 
-/// The chosen sources' items. Anything inside the destination is left to it.
+/// The chosen sources' items. Anything inside a destination is left to it.
 fn source_units(
     index: &Index,
     sources: &[Source],
     offline: &HashSet<i64>,
-    destination: &Path,
+    destination: Option<&Path>,
 ) -> rusqlite::Result<Vec<Unit>> {
     let roots: HashMap<i64, &Source> = sources.iter().map(|s| (s.id, s)).collect();
     let mut units: Vec<Unit> = Vec::new();
@@ -209,7 +244,7 @@ fn source_units(
         };
         if last != Some(row.item) {
             last = Some(row.item);
-            skipping = is_within(destination, &part.path);
+            skipping = destination.is_some_and(|folder| is_within(folder, &part.path));
             if !skipping {
                 units.push(Unit {
                     parts: vec![part],
@@ -486,7 +521,7 @@ fn compare(run: &Run, mut check: Check) -> bool {
     for (name, members) in pending {
         // A copy of the units, so the results can be shown while files are read.
         let units: Vec<(usize, Unit)> = {
-            let progress = run.library.migration.lock();
+            let progress = run.state().lock();
             let Some(check) = &progress.check else {
                 return false;
             };
@@ -562,32 +597,59 @@ fn complete(run: &Run, unit: &Unit, part: &Part, found: (Hash, Option<Hash>)) ->
     Some(whole)
 }
 
-/// Gathers what there is to compare, then compares it.
-fn check_all(run: &Run, scanning: &HashSet<i64>) -> Result<bool, String> {
-    let message = |error: rusqlite::Error| format!("Library database error: {error}");
-    let (settings, sources) = {
-        let index = run.library.index.lock().expect("library index lock");
-        (load_settings(&index), index.sources().map_err(message)?)
-    };
+/// The saved destination, signed in to and found where it was.
+fn ready_destination(library: &Library, settings: &Settings) -> Result<PathBuf, String> {
     let Some(destination) = settings.destination.clone() else {
         return Err("Choose a destination folder first.".into());
     };
-    if !destination.is_dir() || drives::volume_of(&destination.to_string_lossy()) != settings.volume
-    {
+    let address = destination.to_string_lossy().into_owned();
+    // No source may be on the destination's server, so it is signed in here.
+    library.servers.reconnect(&library.index, &address);
+    if !destination.is_dir() || drives::volume_of(&address) != settings.volume {
+        let index = library.index.lock().expect("library index lock");
+        if let Some(login) = library.servers.sign_in_needed(&index, &address) {
+            return Err(format!(
+                "Sign in to {} again: choose the destination, then Connect to a server.",
+                login.host
+            ));
+        }
         return Err(format!(
             "{} cannot be reached. Connect it, or choose another destination.",
             destination.display()
         ));
     }
+    Ok(destination)
+}
+
+/// Gathers what there is to compare, then compares it.
+fn check_all(run: &Run, scanning: &HashSet<i64>) -> Result<bool, String> {
+    let message = |error: rusqlite::Error| format!("Library database error: {error}");
+    let (settings, sources) = {
+        let index = run.library.index.lock().expect("library index lock");
+        (
+            load_settings(&index, run.flow),
+            index.sources().map_err(message)?,
+        )
+    };
+    let destination = match run.flow {
+        Flow::Duplicates => None,
+        Flow::Migration => Some(ready_destination(run.library, &settings)?),
+    };
     let sources: Vec<Source> = sources
         .into_iter()
         .filter(|source| {
             !settings.excluded.contains(&source.id)
-                && !is_within(&destination, Path::new(&source.path))
+                && !destination
+                    .as_deref()
+                    .is_some_and(|folder| is_within(folder, Path::new(&source.path)))
         })
         .collect();
     if sources.is_empty() {
-        return Err("Tick at least one source outside the destination.".into());
+        return Err(if destination.is_some() {
+            "Tick at least one source outside the destination.".into()
+        } else {
+            "Tick at least one source.".into()
+        });
     }
     let offline = run
         .library
@@ -603,25 +665,27 @@ fn check_all(run: &Run, scanning: &HashSet<i64>) -> Result<bool, String> {
     }
     let units = {
         let index = run.library.index.lock().expect("library index lock");
-        source_units(&index, &sources, &offline, &destination).map_err(message)?
+        source_units(&index, &sources, &offline, destination.as_deref()).map_err(message)?
     };
-
-    if !run.stage("Reading the destination", 0) {
-        return Ok(false);
-    }
-    let walk = files::walk(&destination, &|done| run.proceed(done))?;
-    if !run.proceed(0) {
-        return Ok(false);
-    }
     let mut check = Check {
         units,
-        free: files::free_space(&destination),
         ..Check::default()
     };
-    check
-        .units
-        .extend(destination_units(&walk, &destination, &settings.volume));
-    check.taken = walk.taken;
+
+    if let Some(destination) = destination {
+        if !run.stage("Reading the destination", 0) {
+            return Ok(false);
+        }
+        let walk = files::walk(&destination, &|done| run.proceed(done))?;
+        if !run.proceed(0) {
+            return Ok(false);
+        }
+        check.free = files::free_space(&destination);
+        check
+            .units
+            .extend(destination_units(&walk, &destination, &settings.volume));
+        check.taken = walk.taken;
+    }
     Ok(compare(run, check))
 }
 
@@ -642,9 +706,9 @@ pub struct Setup {
 }
 
 #[tauri::command]
-pub async fn migrate_setup(library: State<'_, Arc<Library>>) -> Result<Setup, String> {
+pub async fn migrate_setup(flow: Flow, library: State<'_, Arc<Library>>) -> Result<Setup, String> {
     let index = library.index.lock().expect("library index lock");
-    let settings = load_settings(&index);
+    let settings = load_settings(&index, flow);
     let sources = index.sources().map_err(|error| error.to_string())?;
     let sources = ordered(sources, &settings.order)
         .into_iter()
@@ -666,46 +730,46 @@ pub async fn migrate_setup(library: State<'_, Arc<Library>>) -> Result<Setup, St
 }
 
 /// Changes the saved choices.
-fn change_settings(library: &Library, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+fn change_settings(
+    library: &Library,
+    flow: Flow,
+    change: impl FnOnce(&mut Settings),
+) -> Result<(), String> {
     let index = library.index.lock().expect("library index lock");
-    let mut settings = load_settings(&index);
+    let mut settings = load_settings(&index, flow);
     change(&mut settings);
-    save_settings(&index, &settings)
+    save_settings(&index, flow, &settings)
 }
 
-#[tauri::command]
-pub async fn migrate_pick_destination(
-    app: AppHandle,
-    library: State<'_, Arc<Library>>,
-) -> Result<(), String> {
-    let Some(folder) = app.dialog().file().blocking_pick_folder() else {
-        return Ok(());
-    };
-    let folder = folder.into_path().map_err(|error| error.to_string())?;
-    let folder = real_path(&folder).map_err(|error| error.to_string())?;
-    let volume = drives::volume_of(&folder.to_string_lossy());
-    change_settings(&library, |settings| {
+/// Saves the destination. Returns true if it is a different one.
+fn set_destination(library: &Library, folder: PathBuf, volume: String) -> Result<bool, String> {
+    let mut changed = false;
+    change_settings(library, Flow::Migration, |settings| {
+        changed = settings.destination.as_ref() != Some(&folder) || settings.volume != volume;
         settings.destination = Some(folder);
         settings.volume = volume;
     })?;
-    library.migration.reset();
-    Ok(())
+    Ok(changed)
 }
 
+/// Takes one of the offered locations as the destination: a drive or share
+/// means its top level. The interface never names a folder itself.
 #[tauri::command]
-pub async fn migrate_set_sources(
-    order: Vec<i64>,
-    excluded: Vec<i64>,
+pub async fn migrate_set_destination(
+    id: String,
+    app: AppHandle,
     library: State<'_, Arc<Library>>,
 ) -> Result<(), String> {
-    let mut changed = false;
-    change_settings(&library, |settings| {
-        let excluded: HashSet<i64> = excluded.into_iter().collect();
-        // A new order only changes the suggestions.
-        changed = settings.excluded != excluded;
-        settings.order = order;
-        settings.excluded = excluded;
-    })?;
+    let offered = find_locations(&app, library.inner()).await?;
+    let folder = offered
+        .iter()
+        .find(|location| location.id == id && location.available)
+        .map(|location| location.target().path)
+        .ok_or("This location is not available. Check that it is connected.")?;
+    let volume = drives::volume_of(&folder.to_string_lossy());
+    let changed = set_destination(&library, folder, volume)?;
+    // Keeps the password of the destination's server.
+    library.servers.remember(&library.index);
     if changed {
         library.migration.reset();
     }
@@ -713,7 +777,43 @@ pub async fn migrate_set_sources(
 }
 
 #[tauri::command]
-pub async fn migrate_start(app: AppHandle, library: State<'_, Arc<Library>>) -> Result<(), String> {
+pub async fn migrate_set_sources(
+    flow: Flow,
+    order: Vec<i64>,
+    excluded: Vec<i64>,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    let mut changed = false;
+    change_settings(&library, flow, |settings| {
+        let excluded: HashSet<i64> = excluded.into_iter().collect();
+        // A new order only changes the suggestions.
+        changed = settings.excluded != excluded;
+        settings.order = order;
+        settings.excluded = excluded;
+    })?;
+    if changed {
+        library.check_of(flow).reset();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn migrate_start(
+    flow: Flow,
+    app: AppHandle,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    // Two checks at once would fight over the same disks and network.
+    if library.check_of(flow.other()).lock().status == Status::Checking {
+        return Err(match flow {
+            Flow::Duplicates => {
+                "A Migration check is running. Stop it or wait for it to finish.".into()
+            }
+            Flow::Migration => {
+                "A Duplicates check is running. Stop it or wait for it to finish.".into()
+            }
+        });
+    }
     let scanning: HashSet<i64> = {
         let queue = library.queue.lock().expect("scan queue lock");
         queue
@@ -723,9 +823,9 @@ pub async fn migrate_start(app: AppHandle, library: State<'_, Arc<Library>>) -> 
             .copied()
             .collect()
     };
-    library.migration.reset();
+    library.check_of(flow).reset();
     let number = {
-        let mut progress = library.migration.lock();
+        let mut progress = library.check_of(flow).lock();
         progress.status = Status::Checking;
         progress.stage = "Getting ready";
         progress.run
@@ -733,12 +833,13 @@ pub async fn migrate_start(app: AppHandle, library: State<'_, Arc<Library>>) -> 
     let library = library.inner().clone();
     std::thread::spawn(move || {
         let report = || {
-            if let Err(error) = app.emit(CHANGED, ()) {
+            if let Err(error) = app.emit(CHANGED, flow) {
                 log::warn!("could not report the comparison: {error}");
             }
         };
         let run = Run {
             library: &library,
+            flow,
             number,
             report: &report,
             reported: Mutex::new(Instant::now()),
@@ -759,22 +860,40 @@ pub async fn migrate_start(app: AppHandle, library: State<'_, Arc<Library>>) -> 
 /// Stops the check. What it has found stays on screen, and the fingerprints are
 /// saved, so checking again carries on from there.
 #[tauri::command]
-pub async fn migrate_stop(library: State<'_, Arc<Library>>) -> Result<(), String> {
-    let mut progress = library.migration.lock();
+pub async fn migrate_stop(flow: Flow, library: State<'_, Arc<Library>>) -> Result<(), String> {
+    let state = library.check_of(flow);
+    let mut progress = state.lock();
     if progress.status == Status::Checking {
         progress.run += 1;
         progress.paused = false;
         progress.status = Status::Stopped;
-        library.migration.changed.notify_all();
+        state.changed.notify_all();
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn migrate_pause(paused: bool, library: State<'_, Arc<Library>>) -> Result<(), String> {
-    library.migration.lock().paused = paused;
-    library.migration.changed.notify_all();
+pub async fn migrate_pause(
+    flow: Flow,
+    paused: bool,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    library.check_of(flow).lock().paused = paused;
+    library.check_of(flow).changed.notify_all();
     Ok(())
+}
+
+/// The saved choices, with every source placed in the order the setup shows, so
+/// suggestions follow it before the user has reordered anything.
+fn view_settings(library: &Library, flow: Flow) -> Result<Settings, String> {
+    let index = library.index.lock().expect("library index lock");
+    let mut settings = load_settings(&index, flow);
+    let sources = index.sources().map_err(|error| error.to_string())?;
+    settings.order = ordered(sources, &settings.order)
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+    Ok(settings)
 }
 
 #[derive(Serialize)]
@@ -797,11 +916,12 @@ pub struct View {
 /// asks for them less often than for progress.
 #[tauri::command]
 pub async fn migrate_view(
+    flow: Flow,
     with_plan: bool,
     library: State<'_, Arc<Library>>,
 ) -> Result<View, String> {
-    let settings = load_settings(&library.index.lock().expect("library index lock"));
-    let progress = library.migration.lock();
+    let settings = view_settings(&library, flow)?;
+    let progress = library.check_of(flow).lock();
     Ok(View {
         status: progress.status,
         paused: progress.paused,
@@ -823,8 +943,8 @@ pub async fn migrate_view(
 }
 
 /// The copy's group, as every copy's key, and its path.
-fn find_copy(library: &Library, key: &str) -> Result<(Vec<String>, PathBuf), String> {
-    let progress = library.migration.lock();
+fn find_copy(library: &Library, flow: Flow, key: &str) -> Result<(Vec<String>, PathBuf), String> {
+    let progress = library.check_of(flow).lock();
     let gone = || "This copy is no longer in the results. Check again.".to_string();
     let check = progress.check.as_ref().ok_or_else(gone)?;
     for found in &check.found {
@@ -844,8 +964,8 @@ fn find_copy(library: &Library, key: &str) -> Result<(Vec<String>, PathBuf), Str
 /// Takes this copy, rather than the suggested one, to the destination.
 #[tauri::command]
 pub async fn migrate_choose(key: String, library: State<'_, Arc<Library>>) -> Result<(), String> {
-    let (group, _) = find_copy(&library, &key)?;
-    change_settings(&library, |settings| {
+    let (group, _) = find_copy(&library, Flow::Migration, &key)?;
+    change_settings(&library, Flow::Migration, |settings| {
         for other in &group {
             settings.chosen.remove(other);
         }
@@ -860,8 +980,8 @@ pub async fn migrate_keep(
     kept: bool,
     library: State<'_, Arc<Library>>,
 ) -> Result<(), String> {
-    find_copy(&library, &key)?;
-    change_settings(&library, |settings| {
+    find_copy(&library, Flow::Migration, &key)?;
+    change_settings(&library, Flow::Migration, |settings| {
         if kept {
             settings.kept.insert(key);
         } else {
@@ -872,8 +992,12 @@ pub async fn migrate_keep(
 
 /// Opens File Explorer with the copy selected.
 #[tauri::command]
-pub async fn migrate_reveal(key: String, library: State<'_, Arc<Library>>) -> Result<(), String> {
-    let (_, path) = find_copy(&library, &key)?;
+pub async fn migrate_reveal(
+    flow: Flow,
+    key: String,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    let (_, path) = find_copy(&library, flow, &key)?;
     tauri::async_runtime::spawn_blocking(move || shell::reveal(&path))
         .await
         .map_err(|error| error.to_string())?

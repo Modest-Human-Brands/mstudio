@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
+/** The two uses of a check. Each keeps its own choices and results. */
+export type Flow = 'duplicates' | 'migration'
+
 export interface Setup {
   destination: string | null
   /** In the user's order of preference. */
@@ -93,25 +96,29 @@ export interface Progress {
   sameFile: number
 }
 
-export const getSetup = () => invoke<Setup>('migrate_setup')
+export const getSetup = (flow: Flow) => invoke<Setup>('migrate_setup', { flow })
 
-export const pickDestination = () => invoke<void>('migrate_pick_destination')
+/** Takes an offered location, by its id. */
+export const setDestination = (id: string) => invoke<void>('migrate_set_destination', { id })
 
-export const setSources = (order: number[], excluded: number[]) =>
-  invoke<void>('migrate_set_sources', { order, excluded })
+export const setSources = (flow: Flow, order: number[], excluded: number[]) =>
+  invoke<void>('migrate_set_sources', { flow, order, excluded })
 
-export const start = () => invoke<void>('migrate_start')
+export const start = (flow: Flow) => invoke<void>('migrate_start', { flow })
 
-export const stop = () => invoke<void>('migrate_stop')
+export const stop = (flow: Flow) => invoke<void>('migrate_stop', { flow })
 
-export const setPaused = (paused: boolean) => invoke<void>('migrate_pause', { paused })
+export const setPaused = (flow: Flow, paused: boolean) =>
+  invoke<void>('migrate_pause', { flow, paused })
 
-export const getProgress = (withPlan: boolean) => invoke<Progress>('migrate_view', { withPlan })
+export const getProgress = (flow: Flow, withPlan: boolean) =>
+  invoke<Progress>('migrate_view', { flow, withPlan })
 
 export const chooseCopy = (key: string) => invoke<void>('migrate_choose', { key })
 
 export const keepCopy = (key: string, kept: boolean) => invoke<void>('migrate_keep', { key, kept })
 
-export const revealCopy = (key: string) => invoke<void>('migrate_reveal', { key })
+export const revealCopy = (flow: Flow, key: string) => invoke<void>('migrate_reveal', { flow, key })
 
-export const onChange = (handler: () => void) => listen('migrate://changed', () => handler())
+export const onChange = (flow: Flow, handler: () => void) =>
+  listen<Flow>('migrate://changed', ({ payload }) => payload === flow && handler())

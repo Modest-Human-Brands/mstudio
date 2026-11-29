@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 
+import DuplicatesView from '@/components/DuplicatesView.vue'
 import EmptyLibrary from '@/components/EmptyLibrary.vue'
 import LibrarySidebar from '@/components/LibrarySidebar.vue'
 import LibraryTotals from '@/components/LibraryTotals.vue'
@@ -43,8 +44,12 @@ async function retry() {
   <div v-else class="relative flex">
     <LibrarySidebar />
 
+    <DuplicatesView
+      v-if="library.screen === 'duplicates' && library.sources.length"
+      class="min-w-0 grow"
+    />
     <MigrationView
-      v-if="library.screen === 'migration' && library.sources.length"
+      v-else-if="library.screen === 'migration' && library.sources.length"
       class="min-w-0 grow"
     />
 

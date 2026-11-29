@@ -21,7 +21,7 @@ export const useLibraryStore = defineStore('library', () => {
   const paused = ref(false)
   const preparing = ref<api.Preparing | null>(null)
   /** What fills the space beside the sidebar. */
-  const screen = ref<'library' | 'migration'>('library')
+  const screen = ref<'library' | 'duplicates' | 'migration'>('library')
   /** The source picker, opened over a library that already has sources. */
   const pickerOpen = ref(false)
   /** The user chose "Scan later" on the first screen. */

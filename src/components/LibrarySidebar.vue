@@ -7,6 +7,11 @@ import { useLibraryStore } from '@/stores/library'
 import AppIcon from './AppIcon.vue'
 import ServerDialog from './ServerDialog.vue'
 
+const TOOLS = [
+  { screen: 'duplicates', title: 'Duplicates', icon: 'duplicates' },
+  { screen: 'migration', title: 'Migration', icon: 'server' },
+] as const
+
 const library = useLibraryStore()
 const confirming = ref<number | null>(null)
 const signingIn = ref<Login | null>(null)
@@ -46,17 +51,20 @@ async function remove(id: number) {
         <span class="grow font-medium">All media</span>
         <span class="text-xs text-muted">{{ formatCount(library.media.length) }}</span>
       </button>
-      <button
-        v-if="library.sources.length"
-        type="button"
-        class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
-        :class="{ 'bg-field': library.screen === 'migration' }"
-        :aria-current="library.screen === 'migration' ? 'page' : undefined"
-        @click="library.screen = 'migration'"
-      >
-        <AppIcon name="duplicates" class="size-4" />
-        <span class="grow font-medium">Duplicates &amp; move</span>
-      </button>
+      <template v-if="library.sources.length">
+        <button
+          v-for="tool in TOOLS"
+          :key="tool.screen"
+          type="button"
+          class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
+          :class="{ 'bg-field': library.screen === tool.screen }"
+          :aria-current="library.screen === tool.screen ? 'page' : undefined"
+          @click="library.screen = tool.screen"
+        >
+          <AppIcon :name="tool.icon" class="size-4" />
+          <span class="grow font-medium">{{ tool.title }}</span>
+        </button>
+      </template>
     </div>
 
     <section class="flex flex-col gap-0.5">
