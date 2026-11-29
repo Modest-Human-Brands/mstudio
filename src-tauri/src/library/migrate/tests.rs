@@ -3,20 +3,20 @@ use std::fs;
 use super::*;
 use crate::library::scan;
 
-fn write(folder: &Path, name: &str, contents: &[u8]) {
+pub(super) fn write(folder: &Path, name: &str, contents: &[u8]) {
     let path = folder.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
 
-fn big(byte: u8, middle: u8) -> Vec<u8> {
+pub(super) fn big(byte: u8, middle: u8) -> Vec<u8> {
     let mut contents = vec![byte; 300 * 1024];
     contents[150 * 1024] = middle;
     contents
 }
 
 /// Every file's name, size and date, to show that nothing was changed.
-fn listing(folder: &Path) -> Vec<String> {
+pub(super) fn listing(folder: &Path) -> Vec<String> {
     let mut found: Vec<String> = walkdir::WalkDir::new(folder)
         .into_iter()
         .map(|entry| {
@@ -34,7 +34,7 @@ fn listing(folder: &Path) -> Vec<String> {
     found
 }
 
-fn library(folder: &Path) -> Library {
+pub(super) fn library(folder: &Path) -> Library {
     Library {
         index: Mutex::new(Index::in_memory().unwrap()),
         queue: Mutex::default(),
@@ -45,13 +45,14 @@ fn library(folder: &Path) -> Library {
         servers: crate::library::servers::Servers::new("mstudio-unit-test"),
         migration: Migration::default(),
         duplicates: Migration::default(),
+        removal: removal::Removal::default(),
         opened: Mutex::default(),
         paused_marker: folder.join("paused"),
         thumbnails: folder.join("thumbnails"),
     }
 }
 
-fn scan_into(library: &Library, folder: &Path) {
+pub(super) fn scan_into(library: &Library, folder: &Path) {
     let id = {
         let mut index = library.index.lock().unwrap();
         match index.add_source(folder).unwrap() {
@@ -66,7 +67,7 @@ fn check(library: &Library) -> Plan {
     check_as(library, Flow::Migration)
 }
 
-fn check_as(library: &Library, flow: Flow) -> Plan {
+pub(super) fn check_as(library: &Library, flow: Flow) -> Plan {
     library.check_of(flow).reset();
     let report = || {};
     let run = Run {
@@ -134,6 +135,14 @@ fn plans_a_move_from_two_sources_without_changing_any_file() {
 
     // A second check uses the saved fingerprints and says the same.
     assert_eq!(check(&library).summary.to_copy, found.summary.to_copy);
+
+    // The other clip can be sent instead, and that choice taken back.
+    let keys = [0, 1].map(|at| found.groups[0].copies[at].key.clone());
+    assert!(choose_copies(&library, vec!["x".into()], vec![]).is_err());
+    choose_copies(&library, vec![keys[1].clone()], vec![]).unwrap();
+    assert!(check(&library).groups[0].copies[1].chosen);
+    choose_copies(&library, vec![], keys.to_vec()).unwrap();
+    assert!(check(&library).groups[0].copies[0].chosen);
 }
 
 #[test]
@@ -172,6 +181,52 @@ fn finds_duplicates_among_the_sources_without_a_destination() {
     assert!(found.groups[0].copies[0].suggested);
     // Each flow keeps its own results.
     assert!(library.migration.lock().check.is_none());
+}
+
+#[test]
+fn a_check_says_what_it_read_and_kept_copies_are_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("from");
+    write(&source, "a/clip.mp4", &big(1, 1));
+    write(&source, "b/clip.mp4", &big(1, 1));
+    // The same size as the clips, and unlike them.
+    write(&source, "other.mp4", &big(2, 2));
+
+    let library = library(temp.path());
+    scan_into(&library, &source);
+    let found = check_as(&library, Flow::Duplicates);
+
+    let live = library.duplicates.lock().live.clone();
+    assert_eq!((live.items, live.sources, live.shared), (3, 1, 3));
+    assert_eq!((live.matched, live.groups, live.groups_done), (2, 1, 1));
+    // Three samples, then both clips completely.
+    assert_eq!(live.read, 3 * 128 * 1024 + 2 * 300 * 1024);
+    assert!(live.reading.is_empty());
+    assert_eq!(live.recent.len(), 3);
+
+    let [first, second] = [0, 1].map(|at| found.groups[0].copies[at].key.clone());
+    assert!(found.groups[0].copies[0].reason.is_some());
+    assert!(found.groups[0].copies.iter().all(|copy| !copy.kept));
+    // Nothing kept, and a key from no group, are refused.
+    assert!(keep_copies(&library, vec![vec![]], vec![]).is_err());
+    assert!(keep_copies(&library, vec![vec![first.clone(), "x".into()]], vec![]).is_err());
+    keep_copies(&library, vec![vec![first.clone(), second.clone()]], vec![]).unwrap();
+    // Undoing a bulk change can leave a group with nothing ticked of its own.
+    keep_copies(&library, vec![], vec![first.clone(), second.clone()]).unwrap();
+    let cleared = check_as(&library, Flow::Duplicates);
+    assert!(cleared.groups[0].copies.iter().all(|copy| !copy.kept));
+    keep_copies(&library, vec![vec![second.clone()]], vec![]).unwrap();
+
+    // The choice is still there after checking again, with nothing re-read.
+    let again = check_as(&library, Flow::Duplicates);
+    let kept: Vec<_> = again.groups[0]
+        .copies
+        .iter()
+        .map(|copy| copy.kept)
+        .collect();
+    assert_eq!(kept, [false, true]);
+    let live = library.duplicates.lock().live.clone();
+    assert_eq!(live.read, 0);
 }
 
 #[test]

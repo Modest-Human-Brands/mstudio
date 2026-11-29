@@ -115,7 +115,37 @@ const defineCheckStore = (flow: api.Flow) =>
       )
     }
 
+    /**
+     * Ticks show at once. The results are large, so they are changed here
+     * rather than loaded again.
+     */
+    async function keepCopies(choices: string[][], cleared: string[] = []) {
+      error.value = null
+      const kept = new Set(choices.flat())
+      const changed = new Set([...kept, ...cleared])
+      const found = plan.value
+      if (found) {
+        plan.value = {
+          ...found,
+          groups: found.groups.map((group) => {
+            if (!group.copies.some((copy) => changed.has(copy.key))) return group
+            return {
+              ...group,
+              copies: group.copies.map((copy) => ({ ...copy, kept: kept.has(copy.key) })),
+            }
+          }),
+        }
+      }
+      try {
+        await api.keepCopies(choices, cleared)
+      } catch (problem) {
+        report(problem)
+        await load(true).catch(report)
+      }
+    }
+
     return {
+      keepCopies,
       setup,
       progress,
       plan,
@@ -127,7 +157,8 @@ const defineCheckStore = (flow: api.Flow) =>
       start: () => act(() => api.start(flow)),
       stop: () => act(() => api.stop(flow)),
       setPaused: (paused: boolean) => act(() => api.setPaused(flow, paused), false),
-      choose: (key: string) => act(() => api.chooseCopy(key)),
+      chooseCopies: (chosen: string[], cleared: string[] = []) =>
+        act(() => api.chooseCopies(chosen, cleared)),
       keep: (key: string, kept: boolean) => act(() => api.keepCopy(key, kept)),
       reveal: (key: string) => api.revealCopy(flow, key).catch(report),
     }

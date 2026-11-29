@@ -381,6 +381,26 @@ impl Index {
         Ok(files)
     }
 
+    /// Forgets files that are known to be gone, and returns their ids.
+    pub fn forget_files(&mut self, volume: &str, paths: &[String]) -> rusqlite::Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let mut forgotten = Vec::new();
+        for path in paths {
+            let ids: Vec<i64> = tx
+                .prepare_cached("SELECT id FROM files WHERE volume = ?1 AND path = ?2")?
+                .query_map([volume, path], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in ids {
+                tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
+                // A stream's other files no longer have it to belong to.
+                tx.execute("UPDATE files SET part_of = NULL WHERE part_of = ?1", [id])?;
+                forgotten.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(forgotten)
+    }
+
     /// Makes the library's sources match the chosen folders. A folder that
     /// another chosen folder includes does not become a source of its own.
     pub fn set_scope(&mut self, chosen: &[Target]) -> rusqlite::Result<Scope> {

@@ -50,8 +50,13 @@ pub fn can_disconnect(_: &str) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn is_network(_: &str) -> bool {
+    false
+}
+
 #[cfg(windows)]
-pub use windows::{can_disconnect, list, mounted, volume_of};
+pub use windows::{can_disconnect, is_network, list, mounted, volume_of};
 
 #[cfg(windows)]
 mod windows {
@@ -172,6 +177,12 @@ mod windows {
         presence::letter(path)
             .and_then(local_volume)
             .unwrap_or_default()
+    }
+
+    /// True for a path on a drive letter that leads to a network.
+    pub fn is_network(path: &str) -> bool {
+        presence::letter(path)
+            .is_some_and(|letter| drive_type(&wide(&format!(r"{letter}:\"))) == REMOTE)
     }
 
     /// True for network storage, cards and drives that are plugged in.

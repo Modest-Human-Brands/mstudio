@@ -5,6 +5,7 @@ import { computed } from 'vue'
 import * as api from '@/library/api'
 import { formatBytes } from '@/library/format'
 import AppIcon from './AppIcon.vue'
+import type { IconName } from './icons'
 import ServerDialog from './ServerDialog.vue'
 
 const props = defineProps<{
@@ -33,9 +34,10 @@ const hints: Partial<Record<api.Location['group'], string>> = {
   external: 'No external drive or card is connected.',
   network: 'No server is added and no network drive is mapped.',
 }
-const actions: Partial<Record<api.Location['group'], { label: string; run: () => unknown }>> = {
-  network: { label: '+ Connect to a server', run: () => (connecting.value = true) },
-  folder: { label: '+ Add folder', run: addFolder },
+type Action = { icon: IconName; label: string; run: () => unknown }
+const actions: Partial<Record<api.Location['group'], Action>> = {
+  network: { icon: 'server', label: 'Connect to a server', run: () => (connecting.value = true) },
+  folder: { icon: 'plus', label: 'Add folder', run: addFolder },
 }
 
 const groups = computed(() => {
@@ -131,9 +133,10 @@ function addShares(paths: string[]) {
         <button
           v-if="actions[group.id]"
           type="button"
-          class="cursor-pointer self-start rounded-lg px-4 py-2 font-medium text-muted hover:bg-field hover:text-title"
+          class="flex cursor-pointer items-center gap-2 self-start rounded-lg px-4 py-2 font-medium text-muted hover:bg-field hover:text-title"
           @click="actions[group.id]!.run()"
         >
+          <AppIcon :name="actions[group.id]!.icon" class="size-4 shrink-0" />
           {{ actions[group.id]!.label }}
         </button>
       </fieldset>

@@ -37,6 +37,14 @@ pub fn run() {
             library::migrate::migrate_choose,
             library::migrate::migrate_keep,
             library::migrate::migrate_reveal,
+            library::migrate::duplicates_keep,
+            library::migrate::removal::removal_preview,
+            library::migrate::removal::removal_start,
+            library::migrate::removal::removal_retry,
+            library::migrate::removal::removal_pause,
+            library::migrate::removal::removal_stop,
+            library::migrate::removal::removal_close,
+            library::migrate::removal::removal_view,
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

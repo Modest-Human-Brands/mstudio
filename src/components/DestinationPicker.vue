@@ -5,6 +5,7 @@ import { onKeyStroke, useEventListener } from '@vueuse/core'
 
 import * as api from '@/library/api'
 import { useMigrationStore } from '@/stores/migration'
+import ActionButton from './ActionButton.vue'
 import LocationList from './LocationList.vue'
 
 const emit = defineEmits<{ close: [] }>()
@@ -75,8 +76,6 @@ onMounted(() => {
   root.value?.focus()
   return load()
 })
-
-const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-default'
 </script>
 
 <template>
@@ -113,21 +112,10 @@ const button = 'cursor-pointer rounded-lg px-4 py-2 font-medium disabled:cursor-
       </p>
 
       <footer class="flex shrink-0 justify-end gap-2">
-        <button
-          type="button"
-          :class="[button, 'text-muted hover:bg-field hover:text-title']"
-          @click="emit('close')"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          :class="[button, 'bg-title text-canvas hover:bg-body disabled:opacity-40']"
-          :disabled="busy || !chosen"
-          @click="confirm"
-        >
+        <ActionButton icon="close" kind="ghost" @click="emit('close')">Cancel</ActionButton>
+        <ActionButton icon="check" kind="primary" :disabled="busy || !chosen" @click="confirm">
           Use as destination
-        </button>
+        </ActionButton>
       </footer>
     </div>
   </div>

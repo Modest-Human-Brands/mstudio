@@ -9,7 +9,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use super::presence::{self, Status};
 use super::{Library, drives, enqueue, thumbnail};
 
-const SOURCES_EVENT: &str = "library://sources";
+pub const SOURCES_EVENT: &str = "library://sources";
 const LOCAL_EVERY: Duration = Duration::from_secs(5);
 /// A server out of reach is slow to answer, so it is asked less often.
 const NETWORK_EVERY: Duration = Duration::from_secs(30);

@@ -10,6 +10,7 @@ pub mod migrate;
 mod prepare;
 mod presence;
 mod preview;
+mod recycle;
 mod scan;
 pub mod servers;
 mod shell;
@@ -31,7 +32,7 @@ use tauri_plugin_dialog::DialogExt;
 
 use db::{Index, Item, MediaRow, Source, Target};
 use locations::Location;
-use watch::Which;
+use watch::{SOURCES_EVENT, Which};
 
 const PROGRESS_EVENT: &str = "library://scan";
 /// While this file exists, scanning stays paused, even after a restart.
@@ -58,8 +59,9 @@ pub struct Library {
     servers: servers::Servers,
     migration: migrate::Migration,
     duplicates: migrate::Migration,
+    removal: migrate::removal::Removal,
     /// The item open in the viewer, the only one whose files are served.
-    opened: Mutex<Option<preview::Opened>>,
+    opened: Mutex<Option<Arc<preview::Opened>>>,
     paused_marker: PathBuf,
     thumbnails: PathBuf,
 }
@@ -70,6 +72,14 @@ impl Library {
             migrate::Flow::Duplicates => &self.duplicates,
             migrate::Flow::Migration => &self.migration,
         }
+    }
+
+    /// The library's sources stay as they are while copies are being removed.
+    fn refuse_while_removing(&self) -> Result<(), String> {
+        if self.removal.is_running() {
+            return Err("A removal is running. Stop it or wait for it to finish.".into());
+        }
+        Ok(())
     }
 
     /// Both checks' results stop applying when the library changes.
@@ -208,7 +218,7 @@ pub async fn library_open(library: State<'_, Arc<Library>>, id: i64) -> Result<D
         return Err("Its drive is disconnected. Connect it to play this.".into());
     }
     let (details, opened) = open(&item, id)?;
-    *library.opened.lock().expect("opened item lock") = opened;
+    *library.opened.lock().expect("opened item lock") = opened.map(Arc::new);
     Ok(details)
 }
 
@@ -225,8 +235,9 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             let app = context.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let library = app.state::<Arc<Library>>();
-                let opened = library.opened.lock().expect("opened item lock");
-                responder.respond(preview::answer(opened.as_ref(), &request));
+                // Not held while reading: a large file must not hold up the others.
+                let opened = library.opened.lock().expect("opened item lock").clone();
+                responder.respond(preview::answer(opened.as_deref(), &request));
             });
         },
     )
@@ -318,6 +329,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         servers: servers::Servers::new(&app.config().identifier),
         migration: migrate::Migration::default(),
         duplicates: migrate::Migration::default(),
+        removal: migrate::removal::Removal::default(),
         opened: Mutex::default(),
         paused_marker,
         thumbnails,
@@ -592,6 +604,7 @@ pub async fn library_scan(
     app: AppHandle,
     library: Shared<'_>,
 ) -> Result<(), String> {
+    library.refuse_while_removing()?;
     let offered = find_locations(&app, library.inner()).await?;
     let chosen = ids
         .iter()
@@ -680,6 +693,7 @@ pub async fn library_set_paused(paused: bool, library: Shared<'_>) -> Result<(),
 /// Removes a folder from the library. The folder and its files are not changed.
 #[tauri::command]
 pub async fn library_remove_source(id: i64, library: Shared<'_>) -> Result<(), String> {
+    library.refuse_while_removing()?;
     library.stop_scanning(id);
     let files = library
         .index

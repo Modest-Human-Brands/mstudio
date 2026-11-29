@@ -22,6 +22,7 @@ const copy = (key: string, source: number | null, chosen = false): Copy => ({
   kept: false,
   also: [],
   doubtful: false,
+  reason: null,
 })
 
 const amount = (count: number, bytes: number) => ({ count, bytes })
@@ -35,6 +36,19 @@ const results: Progress = {
   bytes: true,
   error: null,
   sameFile: 0,
+  elapsed: 0,
+  live: {
+    items: 3,
+    sources: 2,
+    shared: 2,
+    matched: 2,
+    read: 0,
+    groups: 1,
+    groupsDone: 0,
+    groupSources: [],
+    reading: [],
+    recent: [],
+  },
   plan: {
     summary: {
       items: amount(3, 3072),
@@ -129,14 +143,10 @@ describe('Migration and Duplicates', () => {
     const { wrapper, click } = await render({ destination: null, sources: choices }, idle)
 
     expect(wrapper.text()).toContain('copies, moves and deletes nothing')
-    const check = wrapper.get('[aria-label="Check for duplicates"]')
+    const check = wrapper.findAll('button').find((b) => b.text() === 'Check for duplicates')!
     expect(check.attributes('disabled')).toBeDefined()
 
-    await wrapper
-      .findAll('button')
-      .find((button) => button.text().startsWith('Choose destination'))!
-      .trigger('click')
-    await flushPromises()
+    await click('Choose destination')
     const radios = wrapper.findAll('input[type=radio]')
     // An offline drive cannot take anything.
     expect(radios[1]!.attributes('disabled')).toBeDefined()
@@ -166,7 +176,7 @@ describe('Migration and Duplicates', () => {
       { flow: 'migration', order: [1, 2], excluded: [2] },
     ])
 
-    await click('+ Add source')
+    await click('Add source')
     expect(useLibraryStore().pickerOpen).toBe(true)
     wrapper.unmount()
   })
@@ -176,32 +186,42 @@ describe('Migration and Duplicates', () => {
     const { wrapper, click } = await render(setup, results)
 
     const text = wrapper.text()
-    expect(text).toContain('2.0 KB')
-    expect(text).toContain('free · 1.0 KB short')
-    expect(text).toContain('1 group confirmed')
-    expect(text).toContain('E:\\Library')
-    const circle = wrapper.get('[aria-label="1 duplicate group. Check again"]')
+    expect(text).toContain('to copy · 2 items')
+    expect(text).toContain('free at the destination · 1.0 KB short')
+    expect(text).toContain('1.0 KB short: free space')
+    expect(text).toContain('SEND')
+    expect(text).toContain('REMOVE')
+    const move = wrapper.findAll('button').find((b) => b.text() === 'Move 2.0 KB')!
+    expect(move.attributes('disabled')).toBeDefined()
 
     await click('1 item would get a number added')
     expect(wrapper.text()).toContain('x (2).jpg')
 
     expect(wrapper.text()).toContain('D:\\second')
-    await wrapper.findAll('input[type=radio]')[1]!.setValue(true)
+    await wrapper.get('[aria-label^="Send second.mp4"]').setValue(true)
     await flushPromises()
-    await wrapper
-      .findAll('label')
-      .filter((label) => label.text() === 'Leave original in place')[1]!
-      .get('input')
-      .setValue(true)
+    await wrapper.get('[aria-label^="Keep original second.mp4"]').setValue(true)
     await flushPromises()
+
+    // Apply to all sends one source's copies, and Undo takes the choice back.
+    await click('Apply to all…')
+    await wrapper.findAll('[role=dialog] input[type=radio]')[1]!.setValue(true)
+    await click('Apply to 1 group')
+    expect(wrapper.text()).toContain('copies are now sent in 1 group.')
+    await click('Undo')
     await wrapper
       .findAll('button')
       .filter((b) => b.text() === 'Show in folder')[1]!
       .trigger('click')
-    await circle.trigger('click')
-    await flushPromises()
+    await click('Check again')
 
-    expect(commands).toContainEqual(['migrate_choose', { key: 'second' }])
+    expect(
+      commands.filter(([command]) => command === 'migrate_choose').map(([, args]) => args),
+    ).toEqual([
+      { chosen: ['second'], cleared: [] },
+      { chosen: ['second'], cleared: [] },
+      { chosen: [], cleared: ['first', 'second'] },
+    ])
     expect(commands).toContainEqual(['migrate_keep', { key: 'second', kept: true }])
     expect(commands).toContainEqual(['migrate_reveal', { flow: 'migration', key: 'second' }])
     expect(commands).toContainEqual(['migrate_start', { flow: 'migration' }])
@@ -213,8 +233,7 @@ describe('Migration and Duplicates', () => {
     const { wrapper, click } = await render({ destination: 'E:\\', sources: choices }, running)
 
     expect(wrapper.text()).toContain('50% · Estimating time left… · 512 B of 1.0 KB read')
-    const circle = wrapper.get('[aria-label="Checking for duplicates, 50%"]')
-    expect(circle.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('Checking matches completely')
     await click('Pause')
     await click('Stop')
 
@@ -223,32 +242,103 @@ describe('Migration and Duplicates', () => {
     wrapper.unmount()
   })
 
-  it('finds duplicates without a destination and offers nothing that moves them', async () => {
+  it('reviews duplicates, saving which copies are kept', async () => {
     const setup = { destination: null, sources: choices }
     const { wrapper, click } = await render(setup, results, DuplicatesView)
+    const keep = (key: string) => wrapper.get(`[aria-label^="Keep ${key}.mp4"]`)
 
-    expect(wrapper.text()).toContain('1 duplicate group · 1.0 KB in extra copies')
-    expect(wrapper.text()).toContain('Suggested to keep')
-    expect(wrapper.find('input[type=radio]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('1 duplicate group · 1.0 KB can be freed')
+    expect(wrapper.text()).toContain('KEEP')
+    expect(wrapper.text()).toContain('REMOVE')
     expect(wrapper.text()).not.toContain('Leave original in place')
+    // The only kept copy cannot be unticked. Removal is reviewed before it starts.
+    expect(keep('first').attributes('disabled')).toBeDefined()
+    const removal = wrapper.findAll('button').find((b) => b.text().startsWith('Review removal'))!
+    await removal.trigger('click')
+    await flushPromises()
+    expect(commands.map(([command]) => command)).toContain('removal_preview')
+    expect(commands.map(([command]) => command)).not.toContain('removal_start')
+
+    await keep('second').setValue(true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('0 B can be freed')
+    expect(removal.attributes('disabled')).toBeDefined()
+    await keep('first').setValue(false)
+    await flushPromises()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '1' }))
+    await flushPromises()
+    expect(
+      commands.filter(([command]) => command === 'duplicates_keep').map(([, args]) => args),
+    ).toEqual([
+      { groups: [['first', 'second']], cleared: [] },
+      { groups: [['second']], cleared: [] },
+      { groups: [['first']], cleared: [] },
+    ])
+
+    // Apply to all keeps one source's copies, and Undo puts the ticks back.
+    commands.length = 0
+    await click('Apply to all…')
+    const sources = wrapper.findAll('[role=dialog] input[type=radio]')
+    await sources[1]!.setValue(true)
+    await click('Apply to 1 group')
+    expect(wrapper.text()).toContain('copies are now kept in 1 group.')
+    await click('Undo')
+    expect(
+      commands.filter(([command]) => command === 'duplicates_keep').map(([, args]) => args),
+    ).toEqual([
+      { groups: [['second']], cleared: [] },
+      { groups: [['first']], cleared: [] },
+    ])
+    expect(wrapper.text()).not.toContain('Undo')
+
     await wrapper
       .findAll('button')
       .filter((b) => b.text() === 'Show in folder')[1]!
       .trigger('click')
+    expect(commands).toContainEqual(['migrate_reveal', { flow: 'duplicates', key: 'second' }])
+
+    await wrapper.get('input[type=search]').setValue('nothing like this')
+    expect(wrapper.text()).toContain('No group matches.')
 
     await click('Edit sources')
     expect(wrapper.text()).not.toContain('Destination')
-    expect(wrapper.text()).toContain('1st')
+    expect(wrapper.text()).toContain('This check covers')
     await wrapper.findAll('input[type=checkbox]')[1]!.setValue(false)
     await flushPromises()
-    await click('Check again')
+    await click('Check for duplicates')
 
-    expect(commands).toContainEqual(['migrate_reveal', { flow: 'duplicates', key: 'second' }])
     expect(commands).toContainEqual([
       'migrate_set_sources',
       { flow: 'duplicates', order: [1, 2], excluded: [2] },
     ])
     expect(commands).toContainEqual(['migrate_start', { flow: 'duplicates' }])
+    wrapper.unmount()
+  })
+
+  it('shows the files while duplicates are being checked', async () => {
+    const running: Progress = {
+      ...results,
+      status: 'checking',
+      stage: 'Comparing samples',
+      done: 512,
+      total: 1024,
+      live: {
+        ...results.live,
+        reading: [{ id: 1, name: 'now.mp4', folder: 'clips', source: 1, size: 1024, done: 0 }],
+        recent: [{ name: 'seen.jpg', folder: 'photos', source: 2, outcome: 'offline' }],
+      },
+    }
+    const setup = { destination: null, sources: choices }
+    const { wrapper, click } = await render(setup, running, DuplicatesView)
+
+    expect(wrapper.text()).toContain('now.mp4')
+    expect(wrapper.text()).toContain('seen.jpg')
+    expect(wrapper.text()).toContain('Offline and not read before, left out')
+    await click('Pause')
+    await click('Stop')
+
+    expect(commands).toContainEqual(['migrate_pause', { flow: 'duplicates', paused: true }])
+    expect(commands).toContainEqual(['migrate_stop', { flow: 'duplicates' }])
     wrapper.unmount()
   })
 })

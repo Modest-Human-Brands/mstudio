@@ -1,10 +1,13 @@
 //! The Duplicates and Migration checks. Both compare the chosen sources with
 //! each other; a migration also compares them with its destination and reports
-//! what a move would do. They only read. Nothing is copied, moved or deleted here.
+//! what a move would do. Checks only read. Only `removal` moves copies, to the
+//! Recycle Bin.
 
 mod files;
+mod live;
 mod matching;
 mod plan;
+pub mod removal;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +21,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::db::{Index, Source};
 use super::{Library, drives, find_locations, shell, smb};
+use live::{Live, Outcome};
 use matching::{Hash, Signature};
 use plan::{Check, Found, Part, Plan, Settings, Unit};
 
@@ -87,6 +91,8 @@ struct Progress {
     error: Option<String>,
     /// Present once there are results worth showing.
     check: Option<Check>,
+    started: Option<Instant>,
+    live: Live,
 }
 
 #[derive(Default)]
@@ -150,6 +156,15 @@ impl Run<'_> {
         going
     }
 
+    /// Changes what is shown as being worked on. It is sent with the next
+    /// report.
+    fn note(&self, change: impl FnOnce(&mut Live)) {
+        let mut progress = self.state().lock();
+        if progress.run == self.number {
+            change(&mut progress.live);
+        }
+    }
+
     /// Changes the progress of this run, unless it has been stopped.
     fn update(&self, change: impl FnOnce(&mut Progress)) -> bool {
         let mut progress = self.state().lock();
@@ -167,6 +182,7 @@ impl Run<'_> {
             progress.stage = stage;
             progress.done = 0;
             progress.total = total;
+            progress.live.reading.clear();
         })
     }
 }
@@ -299,12 +315,18 @@ fn destination_units(walk: &files::Walk, destination: &Path, volume: &str) -> Ve
         .collect()
 }
 
+/// A file's fingerprints, and whether an earlier check already knew them.
+type Sampled = Result<((Hash, Option<Hash>), bool), Outcome>;
+
 /// One file's sample and, if known, full fingerprint: from an earlier check
 /// while the file is unchanged, otherwise by reading it.
-fn sample_part(run: &Run, unit: &Unit, part: &Part) -> Option<(Hash, Option<Hash>)> {
+fn sample_part(run: &Run, unit: &Unit, part: &Part, id: u64) -> Sampled {
     // Reading an online-only file would download it.
-    if part.cloud || (unit.online && !files::is_unchanged(&part.path, part.size, part.modified)) {
-        return None;
+    if part.cloud {
+        return Err(Outcome::Online);
+    }
+    if unit.online && !files::is_unchanged(&part.path, part.size, part.modified) {
+        return Err(Outcome::Unreadable);
     }
     let path = part.path.to_string_lossy();
     let saved = run.library.index.lock().expect("library index lock").print(
@@ -314,15 +336,29 @@ fn sample_part(run: &Run, unit: &Unit, part: &Part) -> Option<(Hash, Option<Hash
         part.modified,
     );
     if let Ok(Some(saved)) = saved {
-        return Some(saved);
+        return Ok((saved, true));
     }
     // An offline copy can only be known from an earlier check.
     if !unit.online {
-        return None;
+        return Err(Outcome::Offline);
     }
-    let found = files::sample(&part.path, part.size).ok()?;
+    run.note(|live| live.begin(id, unit, part));
+    run.proceed(0);
+    let found = files::sample(&part.path, part.size);
+    run.note(|live| {
+        if found.is_ok() {
+            live.advance(id, files::sample_length(part.size));
+        }
+        live.end(id);
+    });
+    let found = found.map_err(|_| Outcome::Unreadable)?;
     save_print(run, unit, part, found);
-    Some(found)
+    Ok((found, false))
+}
+
+/// A number for one file of one unit.
+fn read_id(unit: usize, part: usize) -> u64 {
+    ((unit as u64) << 24) | part as u64
 }
 
 fn save_print(run: &Run, unit: &Unit, part: &Part, found: (Hash, Option<Hash>)) {
@@ -432,26 +468,71 @@ fn saving(check: &Check, members: &[usize]) -> u64 {
 /// become confirmed one group at a time.
 fn compare(run: &Run, mut check: Check) -> bool {
     let mut candidates = matching::by_size_of(&check.units);
-    let wanted: Vec<usize> = candidates.iter().flatten().copied().collect();
-    let files: usize = wanted.iter().map(|&at| check.units[at].parts.len()).sum();
+    let wanted: Vec<(usize, usize)> = candidates
+        .iter()
+        .enumerate()
+        .flat_map(|(size, members)| members.iter().map(move |&at| (size, at)))
+        .collect();
+    let files: usize = wanted
+        .iter()
+        .map(|&(_, at)| check.units[at].parts.len())
+        .sum();
+    run.note(|live| live.shared = wanted.len() as u64);
     if !run.stage("Comparing samples", files as u64) {
         return false;
     }
+    // How many items have each sample so far, to count matches as they appear.
+    let seen: Mutex<HashMap<(usize, Signature), u64>> = Mutex::default();
     let sampled: Vec<(usize, Option<Prints>)> = READERS.install(|| {
         wanted
             .par_iter()
-            .map(|&at| {
+            .map(|&(size, at)| {
                 let unit = &check.units[at];
-                let prints = unit
-                    .parts
-                    .iter()
-                    .map(|part| {
-                        run.proceed(1)
-                            .then(|| sample_part(run, unit, part))
-                            .flatten()
-                    })
-                    .collect();
-                (at, prints)
+                let mut prints = Prints::new();
+                let mut skipped = None;
+                let mut remembered = true;
+                for (position, part) in unit.parts.iter().enumerate() {
+                    if !run.proceed(0) {
+                        return (at, None);
+                    }
+                    match sample_part(run, unit, part, read_id(at, position)) {
+                        Ok((found, known)) => {
+                            prints.push(found);
+                            remembered &= known;
+                        }
+                        Err(outcome) => skipped = Some(outcome),
+                    }
+                    run.proceed(1);
+                }
+                if let Some(outcome) = skipped {
+                    run.note(|live| live.compared(unit, outcome));
+                    return (at, None);
+                }
+                let alike = {
+                    let mut seen = seen.lock().expect("sample counts lock");
+                    let count = seen
+                        .entry((size, sample_signature(unit, &prints)))
+                        .or_default();
+                    *count += 1;
+                    *count
+                };
+                run.note(|live| {
+                    // The second of a kind makes the first a match too.
+                    live.matched += match alike {
+                        1 => 0,
+                        2 => 2,
+                        _ => 1,
+                    };
+                    let outcome = if alike > 1 {
+                        Outcome::Match
+                    } else if remembered {
+                        Outcome::Remembered
+                    } else {
+                        Outcome::Single
+                    };
+                    live.compared(unit, outcome);
+                });
+                (at, Some(prints))
             })
             .collect()
     });
@@ -511,6 +592,11 @@ fn compare(run: &Run, mut check: Check) -> bool {
         .iter()
         .map(|found| (found.name.clone(), found.units.clone()))
         .collect();
+    run.note(|live| {
+        live.groups = pending.len() as u64;
+        // Now without second addresses of one file.
+        live.matched = pending.iter().map(|(_, units)| units.len() as u64).sum();
+    });
     if !run.update(|progress| progress.check = Some(check)) {
         return false;
     }
@@ -530,6 +616,8 @@ fn compare(run: &Run, mut check: Check) -> bool {
                 .map(|&at| (at, check.units[at].clone()))
                 .collect()
         };
+        let sources: Vec<Option<i64>> = units.iter().map(|(_, unit)| unit.source).collect();
+        run.note(|live| live.group_sources = sources);
         let whole: HashMap<usize, Option<Vec<Hash>>> = READERS.install(|| {
             units
                 .par_iter()
@@ -538,7 +626,10 @@ fn compare(run: &Run, mut check: Check) -> bool {
                         .parts
                         .iter()
                         .zip(&prints[at])
-                        .map(|(part, found)| complete(run, unit, part, *found))
+                        .enumerate()
+                        .map(|(position, (part, found))| {
+                            complete(run, unit, part, *found, read_id(*at, position))
+                        })
                         .collect();
                     (*at, hashes)
                 })
@@ -572,6 +663,7 @@ fn compare(run: &Run, mut check: Check) -> bool {
                 units,
             });
             check.found.splice(position..=position, exact);
+            progress.live.groups_done += 1;
         });
         if !going {
             return false;
@@ -581,14 +673,26 @@ fn compare(run: &Run, mut check: Check) -> bool {
 }
 
 /// A file's full fingerprint.
-fn complete(run: &Run, unit: &Unit, part: &Part, found: (Hash, Option<Hash>)) -> Option<Hash> {
+fn complete(
+    run: &Run,
+    unit: &Unit,
+    part: &Part,
+    found: (Hash, Option<Hash>),
+    id: u64,
+) -> Option<Hash> {
     if let Some(whole) = found.1 {
         return Some(whole);
     }
     if !unit.online {
         return None;
     }
-    let whole = files::full(&part.path, part.size, &|read| run.proceed(read)).ok()?;
+    run.note(|live| live.begin(id, unit, part));
+    let whole = files::full(&part.path, part.size, &|read| {
+        run.note(|live| live.advance(id, read));
+        run.proceed(read)
+    });
+    run.note(|live| live.end(id));
+    let whole = whole.ok()?;
     // It must not have changed while it was read.
     if !files::is_unchanged(&part.path, part.size, part.modified) {
         return None;
@@ -667,6 +771,10 @@ fn check_all(run: &Run, scanning: &HashSet<i64>) -> Result<bool, String> {
         let index = run.library.index.lock().expect("library index lock");
         source_units(&index, &sources, &offline, destination.as_deref()).map_err(message)?
     };
+    run.note(|live| {
+        live.items = units.len() as u64;
+        live.sources = sources.len() as u64;
+    });
     let mut check = Check {
         units,
         ..Check::default()
@@ -803,6 +911,9 @@ pub async fn migrate_start(
     app: AppHandle,
     library: State<'_, Arc<Library>>,
 ) -> Result<(), String> {
+    if library.removal.is_running() {
+        return Err("A removal is running. Stop it or wait for it to finish.".into());
+    }
     // Two checks at once would fight over the same disks and network.
     if library.check_of(flow.other()).lock().status == Status::Checking {
         return Err(match flow {
@@ -828,6 +939,7 @@ pub async fn migrate_start(
         let mut progress = library.check_of(flow).lock();
         progress.status = Status::Checking;
         progress.stage = "Getting ready";
+        progress.started = Some(Instant::now());
         progress.run
     };
     let library = library.inner().clone();
@@ -910,6 +1022,9 @@ pub struct View {
     plan: Option<Plan>,
     /// Files reached by two addresses, counted once.
     same_file: usize,
+    live: Live,
+    /// Milliseconds since the check started.
+    elapsed: u64,
 }
 
 /// The progress, and the results if asked for. They are large, so the interface
@@ -939,6 +1054,10 @@ pub async fn migrate_view(
             .check
             .as_ref()
             .map_or(0, |check| check.aliases.len()),
+        live: progress.live.clone(),
+        elapsed: progress
+            .started
+            .map_or(0, |started| started.elapsed().as_millis() as u64),
     })
 }
 
@@ -961,15 +1080,34 @@ fn find_copy(library: &Library, flow: Flow, key: &str) -> Result<(Vec<String>, P
     Err(gone())
 }
 
-/// Takes this copy, rather than the suggested one, to the destination.
+/// Takes these copies, rather than the suggested ones, to the destination, and
+/// forgets the choices made for `cleared`.
 #[tauri::command]
-pub async fn migrate_choose(key: String, library: State<'_, Arc<Library>>) -> Result<(), String> {
-    let (group, _) = find_copy(&library, Flow::Migration, &key)?;
-    change_settings(&library, Flow::Migration, |settings| {
-        for other in &group {
-            settings.chosen.remove(other);
+pub async fn migrate_choose(
+    chosen: Vec<String>,
+    cleared: Vec<String>,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    choose_copies(&library, chosen, cleared)
+}
+
+fn choose_copies(
+    library: &Library,
+    chosen: Vec<String>,
+    cleared: Vec<String>,
+) -> Result<(), String> {
+    let picks = chosen.into_iter().map(|key| vec![key]).collect();
+    let changes = with_groups(library, Flow::Migration, picks)?;
+    change_settings(library, Flow::Migration, |settings| {
+        for key in &cleared {
+            settings.chosen.remove(key);
         }
-        settings.chosen.insert(key);
+        for (group, taken) in changes {
+            for key in &group {
+                settings.chosen.remove(key);
+            }
+            settings.chosen.extend(taken);
+        }
     })
 }
 
@@ -988,6 +1126,80 @@ pub async fn migrate_keep(
             settings.kept.remove(&key);
         }
     })
+}
+
+/// Saves which copies Duplicates keeps: for each group given, its kept copies.
+/// A group whose copies were never given keeps the suggested one.
+#[tauri::command]
+pub async fn duplicates_keep(
+    groups: Vec<Vec<String>>,
+    cleared: Vec<String>,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    keep_copies(&library, groups, cleared)
+}
+
+/// Saves each group's kept copies, and forgets what was ticked for `cleared`.
+fn keep_copies(
+    library: &Library,
+    groups: Vec<Vec<String>>,
+    cleared: Vec<String>,
+) -> Result<(), String> {
+    let changes = with_groups(library, Flow::Duplicates, groups)?;
+    change_settings(library, Flow::Duplicates, |settings| {
+        for key in &cleared {
+            settings.kept.remove(key);
+        }
+        for (group, kept) in changes {
+            for key in &group {
+                settings.kept.remove(key);
+            }
+            settings.kept.extend(kept);
+        }
+    })
+}
+
+/// The keys of a whole group, and those picked from it.
+type Picked = (Vec<String>, Vec<String>);
+
+/// Pairs each pick of copies with its group, which must hold all of them. Many
+/// can come at once, so their keys are looked up from one table.
+fn with_groups(
+    library: &Library,
+    flow: Flow,
+    picks: Vec<Vec<String>>,
+) -> Result<Vec<Picked>, String> {
+    let progress = library.check_of(flow).lock();
+    let gone = || "This copy is no longer in the results. Check again.".to_string();
+    let check = progress.check.as_ref().ok_or_else(gone)?;
+    let keys: Vec<Vec<String>> = check
+        .found
+        .iter()
+        .map(|found| {
+            found
+                .units
+                .iter()
+                .map(|&at| check.units[at].key())
+                .collect()
+        })
+        .collect();
+    let at: HashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .flat_map(|(group, keys)| keys.iter().map(move |key| (key.as_str(), group)))
+        .collect();
+    let mut found = Vec::new();
+    for picked in picks {
+        let Some(first) = picked.first() else {
+            return Err("At least one copy of each group is kept.".into());
+        };
+        let group = &keys[*at.get(first.as_str()).ok_or_else(gone)?];
+        if !picked.iter().all(|key| group.contains(key)) {
+            return Err("These copies are not in one group. Check again.".into());
+        }
+        found.push((group.clone(), picked));
+    }
+    Ok(found)
 }
 
 /// Opens File Explorer with the copy selected.

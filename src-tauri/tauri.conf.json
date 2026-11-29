@@ -29,7 +29,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost media: http://media.localhost; media-src blob: media: http://media.localhost; worker-src blob:; img-src 'self' data: asset: http://asset.localhost; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost media: http://media.localhost; media-src blob: media: http://media.localhost; worker-src blob:; img-src 'self' data: asset: http://asset.localhost media: http://media.localhost; style-src 'self' 'unsafe-inline'",
       "assetProtocol": {
         "enable": true,
         "scope": ["$APPCACHE/thumbnails/*"]

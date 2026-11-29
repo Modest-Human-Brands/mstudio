@@ -7,9 +7,30 @@ import type { Source } from './api'
 export const sourceName = ({ label, path }: Pick<Source, 'label' | 'path'>) =>
   label || basename(path) || path
 
+/** A folder's own name, or "Library on nas" for a share. */
+export function destinationName(path: string) {
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  if (path.startsWith('\\\\') && parts.length === 2) return `${parts[1]} on ${parts[0]}`
+  return parts.at(-1) ?? path
+}
+
+const ordinal = new Intl.PluralRules('en-US', { type: 'ordinal' })
+const SUFFIXES: Partial<Record<Intl.LDMLPluralRule, string>> = {
+  one: 'st',
+  two: 'nd',
+  few: 'rd',
+}
+
+/** "1st", "2nd" and so on. */
+export const formatRank = (place: number) => `${place}${SUFFIXES[ordinal.select(place)] ?? 'th'}`
+
 const count = new Intl.NumberFormat('en-US')
 
 export const formatCount = (value: number) => count.format(value)
+
+/** "1 group", "2 groups". */
+export const formatAmount = (value: number, one: string, many = `${one}s`) =>
+  `${count.format(value)} ${value === 1 ? one : many}`
 
 /** Uses 1024-based units, as Windows does. */
 export function formatBytes(bytes: number) {

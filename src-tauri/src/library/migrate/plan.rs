@@ -137,6 +137,8 @@ pub struct CopyView {
     pub kept: bool,
     pub also: Vec<String>,
     pub doubtful: bool,
+    /// What put the suggested copy first.
+    pub reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +208,24 @@ fn preference<'a>(
         unit.parts[0].modified,
         unit.path(),
     )
+}
+
+/// The first rule on which the best copy beats the next one.
+fn reason(best: &Unit, next: &Unit, rank: &HashMap<i64, usize>) -> &'static str {
+    let (a, b) = (preference(best, rank), preference(next, rank));
+    if a.0 != b.0 {
+        "the one online now"
+    } else if a.1 != b.1 {
+        "first source"
+    } else if a.2 != b.2 {
+        "clearest name"
+    } else if a.3 != b.3 {
+        "shortest name"
+    } else if a.4 != b.4 {
+        "oldest"
+    } else {
+        "first by folder"
+    }
 }
 
 /// `name (2)`, before the extension of a file.
@@ -333,6 +353,9 @@ pub fn plan(check: &Check, settings: &Settings) -> Plan {
             to_copy.push(chosen);
         }
         let unit = &check.units[suggested];
+        let why = on_sources
+            .get(1)
+            .map(|&next| reason(unit, &check.units[next], &rank));
         let sent = usize::from(!in_destination);
         for &at in &on_sources {
             if in_destination {
@@ -367,6 +390,7 @@ pub fn plan(check: &Check, settings: &Settings) -> Plan {
                     kept: unit.source.is_some() && settings.kept.contains(&key),
                     also: check.also.get(&at).cloned().unwrap_or_default(),
                     doubtful: check.doubtful.contains(&at),
+                    reason: why.filter(|_| !in_destination && at == suggested),
                     key,
                 }
             })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 
 import type { Login, Source } from '@/library/api'
 import { formatCount, sourceName } from '@/library/format'
@@ -15,6 +15,8 @@ const TOOLS = [
 const library = useLibraryStore()
 const confirming = ref<number | null>(null)
 const signingIn = ref<Login | null>(null)
+/** In a small window Duplicates needs the room, so only the icons stay. */
+const narrow = computed(() => library.screen === 'duplicates')
 
 function status({ id, scanned, online }: Source) {
   if (!online) return { label: 'Offline', dot: 'bg-error' }
@@ -38,18 +40,26 @@ async function remove(id: number) {
 </script>
 
 <template>
-  <nav class="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-line p-3">
+  <nav
+    class="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-line p-3"
+    :class="{ 'max-[1100px]:w-14 max-[1100px]:px-2': narrow }"
+  >
     <div class="flex shrink-0 flex-col gap-0.5">
       <button
         type="button"
         class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
         :class="{ 'bg-field': library.screen === 'library' }"
         :aria-current="library.screen === 'library' ? 'page' : undefined"
+        title="All media"
         @click="library.screen = 'library'"
       >
-        <AppIcon name="library" class="size-4" />
-        <span class="grow font-medium">All media</span>
-        <span class="text-xs text-muted">{{ formatCount(library.media.length) }}</span>
+        <AppIcon name="library" class="size-4 shrink-0" />
+        <span class="grow font-medium" :class="{ 'max-[1100px]:sr-only': narrow }">
+          All media
+        </span>
+        <span class="text-xs text-muted" :class="{ 'max-[1100px]:hidden': narrow }">
+          {{ formatCount(library.media.length) }}
+        </span>
       </button>
       <template v-if="library.sources.length">
         <button
@@ -59,15 +69,18 @@ async function remove(id: number) {
           class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
           :class="{ 'bg-field': library.screen === tool.screen }"
           :aria-current="library.screen === tool.screen ? 'page' : undefined"
+          :title="tool.title"
           @click="library.screen = tool.screen"
         >
-          <AppIcon :name="tool.icon" class="size-4" />
-          <span class="grow font-medium">{{ tool.title }}</span>
+          <AppIcon :name="tool.icon" class="size-4 shrink-0" />
+          <span class="grow font-medium" :class="{ 'max-[1100px]:sr-only': narrow }">
+            {{ tool.title }}
+          </span>
         </button>
       </template>
     </div>
 
-    <section class="flex flex-col gap-0.5">
+    <section class="flex flex-col gap-0.5" :class="{ 'max-[1100px]:hidden': narrow }">
       <header class="flex h-7 items-center justify-between px-2 text-xs font-medium text-muted">
         <h2 class="grow">Sources</h2>
         <button

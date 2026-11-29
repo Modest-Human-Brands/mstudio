@@ -58,6 +58,45 @@ export interface Copy {
   also: string[]
   /** It may be the same file as another copy, reached a second way. */
   doubtful: boolean
+  /** What put the suggested copy first. */
+  reason: string | null
+}
+
+/** A file being read now. */
+export interface Reading {
+  id: number
+  name: string
+  /** Inside its source. */
+  folder: string
+  /** Null for the destination. */
+  source: number | null
+  size: number
+  done: number
+}
+
+export interface Compared {
+  name: string
+  folder: string
+  source: number | null
+  outcome: 'match' | 'single' | 'remembered' | 'online' | 'offline' | 'unreadable'
+}
+
+/** What a running check is doing, down to the files. */
+export interface Live {
+  items: number
+  sources: number
+  /** Items whose sizes match another's. Only these are read. */
+  shared: number
+  /** Items whose samples match another's. */
+  matched: number
+  /** Bytes read from files in this check. */
+  read: number
+  groups: number
+  groupsDone: number
+  groupSources: (number | null)[]
+  reading: Reading[]
+  /** The newest first. */
+  recent: Compared[]
 }
 
 export interface Group {
@@ -94,6 +133,9 @@ export interface Progress {
   plan: Plan | null
   /** Files reached by two addresses, counted once. */
   sameFile: number
+  live: Live
+  /** Milliseconds since the check started. */
+  elapsed: number
 }
 
 export const getSetup = (flow: Flow) => invoke<Setup>('migrate_setup', { flow })
@@ -114,9 +156,15 @@ export const setPaused = (flow: Flow, paused: boolean) =>
 export const getProgress = (flow: Flow, withPlan: boolean) =>
   invoke<Progress>('migrate_view', { flow, withPlan })
 
-export const chooseCopy = (key: string) => invoke<void>('migrate_choose', { key })
+/** For Migration: the copies to send, and the keys whose choice is forgotten. */
+export const chooseCopies = (chosen: string[], cleared: string[] = []) =>
+  invoke<void>('migrate_choose', { chosen, cleared })
 
 export const keepCopy = (key: string, kept: boolean) => invoke<void>('migrate_keep', { key, kept })
+
+/** For Duplicates: the copies each given group keeps. */
+export const keepCopies = (groups: string[][], cleared: string[] = []) =>
+  invoke<void>('duplicates_keep', { groups, cleared })
 
 export const revealCopy = (flow: Flow, key: string) => invoke<void>('migrate_reveal', { flow, key })
 

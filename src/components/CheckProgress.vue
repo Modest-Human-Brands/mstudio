@@ -5,7 +5,7 @@ import { useNow } from '@vueuse/core'
 
 import type { Flow } from '@/library/migration'
 import { rate, timeLeft } from '@/library/eta'
-import { formatBytes, formatCount } from '@/library/format'
+import { formatAmount, formatBytes, formatCount } from '@/library/format'
 import { useCheckStore } from '@/stores/migration'
 
 const props = defineProps<{ flow: Flow }>()
@@ -20,6 +20,30 @@ const STAGES = [
 ]
 const current = computed(() => STAGES.indexOf(store.progress?.stage ?? ''))
 
+/** Each step, with what it has found or is doing. */
+const steps = computed(() =>
+  STAGES.map((stage, at) => {
+    const live = store.progress?.live
+    const notes: string[] = [stage]
+    if (at < current.value) {
+      if (stage === 'Getting ready' && live) {
+        notes.push(`${formatAmount(live.items, 'item')} listed`)
+      }
+      if (stage === 'Comparing samples' && live) {
+        notes.push(`${formatCount(live.matched)} likely`)
+      }
+    } else if (at === current.value) {
+      notes.push('now')
+      if (stage === 'Checking matches completely' && live?.groups) {
+        notes.push(`${formatCount(live.groupsDone)} of ${formatAmount(live.groups, 'group')}`)
+      }
+    } else if (at === current.value + 1) {
+      notes.push('next')
+    }
+    return { stage, text: notes.join(' · ') }
+  }),
+)
+
 // The estimate moves each second, also while no progress arrives.
 const now = useNow({ interval: 1000 })
 
@@ -31,7 +55,7 @@ const percent = computed(() => {
 const detail = computed(() => {
   const progress = store.progress
   if (!progress) return ''
-  const { done, total, bytes, paused } = progress
+  const { done, total, bytes, paused, live } = progress
   const parts: string[] = []
   if (paused) parts.push('Paused')
   if (percent.value !== null) parts.push(`${percent.value}%`)
@@ -46,8 +70,11 @@ const detail = computed(() => {
   if (total && bytes) {
     parts.push(`${formatBytes(done)} of ${formatBytes(total)} read`)
     if (speed !== null) parts.push(`${formatBytes(speed)}/s`)
+    if (props.flow === 'duplicates') parts.push('biggest savings first')
   } else if (total) {
     parts.push(`${formatCount(done)} of ${formatCount(total)} files`)
+    if (live?.read) parts.push(`${formatBytes(live.read)} read`)
+    if (speed !== null) parts.push(`${formatCount(Math.round(speed))} files/s`)
   } else if (done) {
     // How many there are is not known until the listing ends.
     parts.push(`${formatCount(done)} files found so far`)
@@ -59,16 +86,23 @@ const detail = computed(() => {
 <template>
   <section
     aria-label="Check progress"
-    class="flex flex-col gap-2 rounded-lg border border-line p-4"
+    class="flex flex-col gap-3 rounded-lg border border-line p-4"
   >
-    <ol class="flex flex-wrap gap-x-6 text-xs">
+    <ol class="flex flex-wrap items-center gap-x-7 gap-y-1 text-xs">
       <li
-        v-for="(stage, at) in STAGES"
-        :key="stage"
-        :class="at < current ? 'text-success' : at === current ? 'text-title' : 'text-muted'"
+        v-for="(step, at) in steps"
+        :key="step.stage"
+        :class="
+          at < current
+            ? 'text-success'
+            : at === current
+              ? 'text-sm font-medium text-title'
+              : 'text-muted'
+        "
         :aria-current="at === current ? 'step' : undefined"
       >
-        {{ at < current ? '✓' : at + 1 }} {{ stage }}
+        <span class="mr-1.5">{{ at < current ? '✓' : at + 1 }}</span>
+        <span>{{ step.text }}</span>
       </li>
     </ol>
     <div
@@ -86,7 +120,8 @@ const detail = computed(() => {
         :class="{ '[animation-play-state:paused]': store.progress?.paused }"
       />
     </div>
-    <p class="text-xs text-title">{{ detail }}</p>
+    <p class="text-xs text-body">{{ detail }}</p>
+    <slot />
   </section>
 </template>
 

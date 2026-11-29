@@ -105,7 +105,7 @@ describe('ScopePicker', () => {
   it('ticks an added folder and says when a ticked drive already includes it', async () => {
     const { wrapper, checked, click } = await render('first', drives)
 
-    await click('+ Add folder')
+    await click('Add folder')
 
     expect(checked()).toEqual(['C:\\', 'C:\\Trips'])
     expect(wrapper.text()).toContain('Chosen folder · included in C:\\')
@@ -156,7 +156,7 @@ describe('ScopePicker', () => {
       await flushPromises()
     }
 
-    await click('+ Connect to a server')
+    await click('Connect to a server')
     await click('Home NAS')
     await wrapper.get('input[name="user"]').setValue('sam')
     await signIn()
@@ -165,7 +165,11 @@ describe('ScopePicker', () => {
     refuse = false
     await signIn()
     await wrapper.findAll('[role=dialog] input')[1]!.trigger('change')
-    await click('Add')
+    await wrapper
+      .findAll('[role=dialog] button')
+      .find((button) => button.text() === 'Add')!
+      .trigger('click')
+    await flushPromises()
 
     expect(wrapper.find('[role=dialog]').exists()).toBe(false)
     expect(calls).toContainEqual([

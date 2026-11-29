@@ -16,6 +16,11 @@ const SAMPLE: u64 = 64 * 1024;
 /// Read at a time. Large reads suit network drives.
 const BLOCK: usize = 1024 * 1024;
 
+/// How many bytes a sample of a file this long reads.
+pub fn sample_length(size: u64) -> u64 {
+    size.min(2 * SAMPLE)
+}
+
 /// A file's fingerprints. A small file's sample covers all of it, so its full
 /// fingerprint is known at once.
 pub fn sample(path: &Path, size: u64) -> io::Result<(Hash, Option<Hash>)> {
