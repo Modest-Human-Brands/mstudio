@@ -37,8 +37,13 @@ pub fn reveal(_: &Path) -> Result<(), String> {
     Err("showing a file in its folder needs Windows".into())
 }
 
+#[cfg(not(windows))]
+pub fn open(_: &Path) -> Result<(), String> {
+    Err("opening a file in another app needs Windows".into())
+}
+
 #[cfg(windows)]
-pub use windows_codecs::{details, reveal, thumbnail};
+pub use windows_codecs::{details, open, reveal, thumbnail};
 
 #[cfg(windows)]
 mod windows_codecs {
@@ -68,9 +73,10 @@ mod windows_codecs {
     };
     use windows::Win32::UI::Shell::{
         ISharedBitmap, IShellItem, IThumbnailCache, LocalThumbnailCache,
-        SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, WTS_ALPHATYPE,
-        WTS_EXTRACTDONOTCACHE, WTSAT_ARGB,
+        SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
+        WTS_ALPHATYPE, WTS_EXTRACTDONOTCACHE, WTSAT_ARGB,
     };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
 
     use super::Details;
@@ -130,6 +136,30 @@ mod windows_codecs {
         // SAFETY: Windows allocated `list`, and nothing uses it after this.
         unsafe { CoTaskMemFree(Some(list.cast_const().cast())) };
         opened.map_err(|error| error.message())
+    }
+
+    /// Opens the file in the app Windows has set for its kind. Only call this
+    /// with an indexed media file: Windows would run a program.
+    pub fn open(path: &Path) -> Result<(), String> {
+        start_com();
+        let name = wide(path);
+        // SAFETY: `name` ends in zero and outlives the call.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR::null(),
+                PCWSTR(name.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Windows reports success as a number above 32.
+        if result.0 as usize > 32 {
+            Ok(())
+        } else {
+            Err("Windows could not open this file in another app.".into())
+        }
     }
 
     pub fn details(path: &Path, video: bool) -> Details {

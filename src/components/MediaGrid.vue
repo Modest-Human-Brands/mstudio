@@ -15,11 +15,18 @@ const viewport = useTemplateRef<HTMLElement>('viewport')
 const { width, height } = useElementSize(viewport)
 const { y } = useScroll(viewport)
 
-const placed = computed(() => layout(library.media, width.value))
+const placed = computed(() => layout(library.shown, width.value))
+// A new search, filter or sort starts at the top.
+watch(
+  () => [library.query, library.typeFilter, library.sortBy],
+  () => {
+    if (viewport.value) viewport.value.scrollTop = 0
+  },
+)
 const shown = computed(() =>
   visible(placed.value, y.value - OVERSCAN, y.value + height.value + OVERSCAN).map((box) => ({
     box,
-    media: library.media[box.index]!,
+    media: library.shown[box.index]!,
   })),
 )
 

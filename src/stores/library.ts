@@ -6,6 +6,7 @@ import * as api from '@/library/api'
 import { describeScan } from '@/library/scanReport'
 import { createThumbnailQueue } from '@/library/thumbnailQueue'
 import { totals } from '@/library/totals'
+import { filterMedia, sortMedia, type SortBy, type TypeFilter } from '@/library/view'
 
 /**
  * How long to wait before reloading the list during a scan. Large lists take
@@ -43,11 +44,22 @@ export const useLibraryStore = defineStore('library', () => {
     sources.value.find((source) => source.id === preparing.value?.sourceId),
   )
 
-  /** Photos wait for their own viewer. */
-  const playable = computed(() => media.value.filter((item) => item.kind !== 'photo'))
+  const query = ref('')
+  const typeFilter = ref<TypeFilter>('all')
+  const sortBy = ref<SortBy>('size')
+  const sorted = computed(() => sortMedia(media.value, sortBy.value))
+  /** What the grid shows, in its order. The viewer steps through the same. */
+  const shown = computed(() => filterMedia(sorted.value, query.value, typeFilter.value))
+  const filtering = computed(() => !!query.value.trim() || typeFilter.value !== 'all')
+
+  function clearFilters() {
+    query.value = ''
+    typeFilter.value = 'all'
+  }
+
   const viewingId = ref<number | null>(null)
   /** The item in the viewer. It closes if a scan removes the item. */
-  const viewing = computed(() => playable.value.find((item) => item.id === viewingId.value))
+  const viewing = computed(() => shown.value.find((item) => item.id === viewingId.value))
 
   function openViewer(id: number) {
     viewingId.value = id
@@ -59,8 +71,8 @@ export const useLibraryStore = defineStore('library', () => {
 
   /** Moves to the item before (-1) or after (1) the one shown. */
   function step(by: number) {
-    const at = playable.value.findIndex((item) => item.id === viewingId.value)
-    const next = at < 0 ? undefined : playable.value[at + by]
+    const at = shown.value.findIndex((item) => item.id === viewingId.value)
+    const next = at < 0 ? undefined : shown.value[at + by]
     if (next) viewingId.value = next.id
   }
 
@@ -193,7 +205,12 @@ export const useLibraryStore = defineStore('library', () => {
     scanReports,
     loaded,
     totals: byType,
-    playable,
+    query,
+    typeFilter,
+    sortBy,
+    shown,
+    filtering,
+    clearFilters,
     viewing,
     openViewer,
     closeViewer,

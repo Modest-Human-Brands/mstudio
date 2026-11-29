@@ -1,9 +1,9 @@
 <script setup lang="ts">
-/** One playable item, laid out like the Figma "Viewer - Video" screen. */
-import { computed, onBeforeUnmount, shallowRef, useTemplateRef, watch } from 'vue'
+/** One item, laid out like the Figma "Viewer" screens. */
+import { computed, onBeforeUnmount, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { onKeyStroke, useFocus } from '@vueuse/core'
 
-import { closeMedia, openMedia, type Details } from '@/library/api'
+import { closeMedia, openMedia, openOutside, revealMedia, type Details } from '@/library/api'
 import {
   formatBytes,
   formatCount,
@@ -15,15 +15,17 @@ import {
 } from '@/library/format'
 import { thumbnailKey } from '@/library/thumbnailQueue'
 import { useLibraryStore } from '@/stores/library'
+import ActionButton from './ActionButton.vue'
 import MediaPlayer from './MediaPlayer.vue'
+import PhotoStage from './PhotoStage.vue'
 
 const library = useLibraryStore()
 const media = computed(() => library.viewing!)
-const position = computed(() => library.playable.findIndex((item) => item.id === media.value.id))
+const position = computed(() => library.shown.findIndex((item) => item.id === media.value.id))
 
 /** The item before, this one and the one after. */
 const strip = computed(() =>
-  library.playable.slice(Math.max(0, position.value - 1), position.value + 2),
+  library.shown.slice(Math.max(0, position.value - 1), position.value + 2),
 )
 watch(strip, (items) => library.wantThumbnails(items), { immediate: true })
 
@@ -31,10 +33,27 @@ watch(strip, (items) => library.wantThumbnails(items), { immediate: true })
 const opened = shallowRef<{ id: number; details?: Details; error?: string } | null>(null)
 const current = computed(() => (opened.value?.id === media.value.id ? opened.value : null))
 
+/** The webview cannot draw every kind of photo. */
+const undrawable = ref(false)
+/** Why the file could not be shown in its folder or opened elsewhere. */
+const outsideError = ref<string | null>(null)
+
+async function outside(action: (id: number) => Promise<void>) {
+  const { id } = media.value
+  outsideError.value = null
+  try {
+    await action(id)
+  } catch (error) {
+    if (library.viewing?.id === id) outsideError.value = String(error)
+  }
+}
+
 watch(
   () => media.value.id,
   async (id) => {
     opened.value = null
+    undrawable.value = false
+    outsideError.value = null
     try {
       const details = await openMedia(id)
       if (library.viewing?.id === id) opened.value = { id, details }
@@ -96,8 +115,11 @@ onKeyStroke('Escape', (event) => {
 })
 shortcut('ArrowUp', () => library.step(-1))
 shortcut('ArrowDown', () => library.step(1))
-shortcut('ArrowLeft', () => player.value?.skip(-5))
-shortcut('ArrowRight', () => player.value?.skip(5))
+// Beside a photo there is nothing to skip through.
+const sideways = (by: number) =>
+  media.value.kind === 'photo' ? library.step(by) : player.value?.skip(5 * by)
+shortcut('ArrowLeft', () => sideways(-1))
+shortcut('ArrowRight', () => sideways(1))
 shortcut(' ', () => player.value?.toggle())
 </script>
 
@@ -122,12 +144,12 @@ shortcut(' ', () => player.value?.toggle())
         ‹ Previous
       </button>
       <span class="text-xs text-muted">
-        {{ formatCount(position + 1) }} / {{ formatCount(library.playable.length) }}
+        {{ formatCount(position + 1) }} / {{ formatCount(library.shown.length) }}
       </span>
       <button
         type="button"
         class="cursor-pointer rounded-lg px-3 py-1.5 hover:bg-field disabled:cursor-default disabled:opacity-40"
-        :disabled="position >= library.playable.length - 1"
+        :disabled="position >= library.shown.length - 1"
         @click="library.step(1)"
       >
         Next ›
@@ -168,6 +190,23 @@ shortcut(' ', () => player.value?.toggle())
             {{ current.details?.folder }}
           </p>
         </div>
+        <div
+          v-else-if="media.kind === 'photo' && undrawable"
+          class="m-auto flex flex-col items-center gap-2 text-center"
+        >
+          <p class="text-base font-medium text-title">This photo can’t be shown here.</p>
+          <p class="text-muted">Another app on this computer may be able to open it.</p>
+          <ActionButton icon="external" kind="primary" @click="outside(openOutside)">
+            Open in default app
+          </ActionButton>
+        </div>
+        <PhotoStage
+          v-else-if="media.kind === 'photo' && current.details?.url"
+          :key="media.id"
+          :url="current.details.url"
+          :name="media.name"
+          @undrawable="undrawable = true"
+        />
         <MediaPlayer
           v-else-if="current.details?.url && media.kind !== 'photo'"
           ref="player"
@@ -192,7 +231,14 @@ shortcut(' ', () => player.value?.toggle())
             </dd>
           </div>
         </dl>
+        <p v-if="outsideError" role="alert" class="text-xs text-warning">{{ outsideError }}</p>
         <p class="text-xs text-muted">Preview only · nothing is changed</p>
+        <div class="flex shrink-0 flex-col gap-2">
+          <ActionButton icon="folder" @click="outside(revealMedia)">Show in folder</ActionButton>
+          <ActionButton icon="external" @click="outside(openOutside)">
+            Open in default app
+          </ActionButton>
+        </div>
       </aside>
     </div>
   </div>

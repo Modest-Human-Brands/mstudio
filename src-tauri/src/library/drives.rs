@@ -14,6 +14,29 @@ pub enum Group {
     Folder,
 }
 
+/// What removing a file from where it is can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reach {
+    /// Only ever to the Recycle Bin.
+    #[default]
+    Local,
+    /// A USB stick or card: to the Recycle Bin if Windows can, else deleted.
+    Removable,
+    /// A network has no Recycle Bin.
+    Network,
+}
+
+pub fn reach_of(path: &str) -> Reach {
+    if super::smb::host_of(path).is_some() || is_network(path) {
+        Reach::Network
+    } else if is_removable(path) {
+        Reach::Removable
+    } else {
+        Reach::Local
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Drive {
     /// The drive's top folder, such as `C:\`.
@@ -55,8 +78,13 @@ pub fn is_network(_: &str) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn is_removable(_: &str) -> bool {
+    false
+}
+
 #[cfg(windows)]
-pub use windows::{can_disconnect, is_network, list, mounted, volume_of};
+pub use windows::{can_disconnect, is_network, is_removable, list, mounted, volume_of};
 
 #[cfg(windows)]
 mod windows {
@@ -179,10 +207,19 @@ mod windows {
             .unwrap_or_default()
     }
 
+    fn is_of_type(path: &str, kind: u32) -> bool {
+        presence::letter(path)
+            .is_some_and(|letter| drive_type(&wide(&format!(r"{letter}:\"))) == kind)
+    }
+
     /// True for a path on a drive letter that leads to a network.
     pub fn is_network(path: &str) -> bool {
-        presence::letter(path)
-            .is_some_and(|letter| drive_type(&wide(&format!(r"{letter}:\"))) == REMOTE)
+        is_of_type(path, REMOTE)
+    }
+
+    /// True for a drive Windows calls removable. Many USB disks are not.
+    pub fn is_removable(path: &str) -> bool {
+        is_of_type(path, REMOVABLE)
     }
 
     /// True for network storage, cards and drives that are plugged in.
@@ -344,6 +381,15 @@ mod windows {
             assert_eq!(volume_of(&root), drive.volume);
             assert!(mounted().iter().any(|(_, id)| *id == drive.volume));
             assert!(!can_disconnect(&root));
+            assert_eq!(super::super::reach_of(&root), super::super::Reach::Local);
+            assert_eq!(
+                super::super::reach_of(r"\\nas\media\a.jpg"),
+                super::super::Reach::Network
+            );
+            assert_eq!(
+                super::super::reach_of(&format!(r"\\?\{root}a.jpg")),
+                super::super::Reach::Local
+            );
             assert!(!is_alias(system.chars().next().unwrap()));
         }
     }

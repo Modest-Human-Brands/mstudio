@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 import type { Login, Source } from '@/library/api'
 import { formatCount, sourceName } from '@/library/format'
 import { useLibraryStore } from '@/stores/library'
+import { useRemovalStore } from '@/stores/removal'
 import AppIcon from './AppIcon.vue'
 import ServerDialog from './ServerDialog.vue'
 
@@ -13,6 +14,7 @@ const TOOLS = [
 ] as const
 
 const library = useLibraryStore()
+const removal = useRemovalStore()
 const confirming = ref<number | null>(null)
 const signingIn = ref<Login | null>(null)
 /** In a small window Duplicates needs the room, so only the icons stay. */
@@ -75,6 +77,13 @@ async function remove(id: number) {
           <AppIcon :name="tool.icon" class="size-4 shrink-0" />
           <span class="grow font-medium" :class="{ 'max-[1100px]:sr-only': narrow }">
             {{ tool.title }}
+          </span>
+          <span
+            v-if="tool.screen === 'duplicates' && removal.view?.status === 'interrupted'"
+            class="text-xs text-warning"
+            :class="{ 'max-[1100px]:hidden': narrow }"
+          >
+            Interrupted
           </span>
         </button>
       </template>

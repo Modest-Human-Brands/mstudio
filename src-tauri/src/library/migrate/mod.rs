@@ -1037,6 +1037,14 @@ pub async fn migrate_view(
 ) -> Result<View, String> {
     let settings = view_settings(&library, flow)?;
     let progress = library.check_of(flow).lock();
+    let mut plan = progress
+        .check
+        .as_ref()
+        .filter(|_| with_plan)
+        .map(|check| plan::plan(check, &settings));
+    if let Some(plan) = plan.as_mut().filter(|_| flow == Flow::Duplicates) {
+        mark_reach(plan);
+    }
     Ok(View {
         status: progress.status,
         paused: progress.paused,
@@ -1045,11 +1053,7 @@ pub async fn migrate_view(
         total: progress.total,
         bytes: progress.stage == FULL_STAGE,
         error: progress.error.clone(),
-        plan: progress
-            .check
-            .as_ref()
-            .filter(|_| with_plan)
-            .map(|check| plan::plan(check, &settings)),
+        plan,
         same_file: progress
             .check
             .as_ref()
@@ -1059,6 +1063,18 @@ pub async fn migrate_view(
             .started
             .map_or(0, |started| started.elapsed().as_millis() as u64),
     })
+}
+
+/// Says for each copy what removing it could do, asking once per drive.
+fn mark_reach(plan: &mut plan::Plan) {
+    let mut known = std::collections::HashMap::new();
+    for copy in plan.groups.iter_mut().flat_map(|group| &mut group.copies) {
+        // A drive letter is enough; each network address is told by its start.
+        let start: String = copy.folder.chars().take(2).collect();
+        copy.reach = *known
+            .entry(start)
+            .or_insert_with(|| drives::reach_of(&copy.folder));
+    }
 }
 
 /// The copy's group, as every copy's key, and its path.

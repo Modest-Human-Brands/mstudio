@@ -25,6 +25,7 @@ const copy = (key: string, changes: Partial<Copy> = {}): Copy => ({
   also: [],
   doubtful: false,
   reason: null,
+  reach: 'local',
   ...changes,
 })
 

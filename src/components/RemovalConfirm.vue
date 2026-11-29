@@ -5,39 +5,29 @@ import { onKeyStroke } from '@vueuse/core'
 
 import type { Preview } from '@/library/removal'
 import { formatAmount, formatBytes } from '@/library/format'
+import { reachRows, type Row } from '@/library/reachRows'
 import ActionButton from './ActionButton.vue'
+import RowList from './RowList.vue'
 
 const props = defineProps<{ preview: Preview }>()
 const emit = defineEmits<{ cancel: []; confirm: [] }>()
 
-const list = new Intl.ListFormat('en-US')
-const on = (places: string[]) => list.format(places)
+/** True if anything could be deleted for good. */
+const permanent = computed(() => props.preview.network.files + props.preview.removable.files > 0)
 
 const title = computed(() => {
-  const { copies, recycle } = props.preview
-  if (!copies) return 'Nothing can be moved to the Recycle Bin'
-  const extra = formatAmount(copies, 'extra copy', 'extra copies')
-  return `Move ${extra} (${formatBytes(recycle.bytes)}) to the Recycle Bin?`
+  const { copies, bytes } = props.preview
+  if (!copies) return 'Nothing can be removed'
+  const extra = `${formatAmount(copies, 'extra copy', 'extra copies')} (${formatBytes(bytes)})`
+  return permanent.value ? `Remove ${extra}?` : `Move ${extra} to the Recycle Bin?`
 })
 
 const rows = computed(() => {
-  const { groups, recycle, network, held, kept } = props.preview
-  const found: { label: string; value: string; warning?: boolean }[] = [
+  const { groups, held, kept } = props.preview
+  const found: Row[] = [
     { label: 'Groups changed', value: formatAmount(groups, 'group') },
+    ...reachRows(props.preview),
   ]
-  if (recycle.files) {
-    found.push({
-      label: 'To the Recycle Bin, if the drive has one',
-      value: `${formatAmount(recycle.files, 'file')} on ${on(recycle.places)}`,
-    })
-  }
-  if (network.files) {
-    found.push({
-      label: 'Stay: a network has no Recycle Bin',
-      value: `${formatAmount(network.files, 'file')} on ${on(network.places)}`,
-      warning: true,
-    })
-  }
   if (held) {
     found.push({
       label: 'Stay: offline or uncertain',
@@ -74,23 +64,17 @@ onKeyStroke('Escape', () => emit('cancel'))
         a ticked copy is still there and that the start and end of both still match.
       </p>
 
-      <dl class="flex flex-col gap-2 rounded-lg bg-field p-3">
-        <div
-          v-for="row in rows"
-          :key="row.label"
-          class="flex gap-3"
-          :class="{ 'text-warning': row.warning }"
-        >
-          <dt class="grow" :class="{ 'text-muted': !row.warning }">{{ row.label }}</dt>
-          <dd class="text-right font-medium" :class="{ 'text-title': !row.warning }">
-            {{ row.value }}
-          </dd>
-        </div>
-      </dl>
+      <RowList :rows="rows" />
 
       <p class="text-xs text-muted">
-        The Recycle Bin frees no space until you empty it. A file Windows can’t put there stays.
-        MStudio never deletes permanently. You can pause or stop at any time.
+        <template v-if="preview.removable.files">
+          A USB or SD card tries the Recycle Bin first.
+        </template>
+        <template v-if="permanent">Deleted files cannot be restored.</template>
+        <template v-if="preview.recycle.files">
+          On other drives, a file Windows can’t put in the Recycle Bin stays.
+        </template>
+        The Recycle Bin frees no space until you empty it. You can pause or stop at any time.
       </p>
 
       <div class="flex justify-end gap-2 pt-1">
@@ -101,7 +85,7 @@ onKeyStroke('Escape', () => emit('cancel'))
           :disabled="!preview.copies"
           @click="emit('confirm')"
         >
-          Move to Recycle Bin
+          {{ permanent ? 'Remove copies' : 'Move to Recycle Bin' }}
         </ActionButton>
       </div>
     </div>

@@ -60,6 +60,8 @@ export interface Copy {
   doubtful: boolean
   /** What put the suggested copy first. */
   reason: string | null
+  /** What removing it in Duplicates could do. */
+  reach: 'local' | 'removable' | 'network'
 }
 
 /** A file being read now. */

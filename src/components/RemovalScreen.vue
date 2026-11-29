@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** A removal while it runs, then its report. */
+/** A removal while it runs or waits to be resumed, then its report. */
 import { computed } from 'vue'
 import { useNow } from '@vueuse/core'
 
@@ -12,6 +12,7 @@ import { useDuplicatesStore } from '@/stores/migration'
 import { useRemovalStore } from '@/stores/removal'
 import ActionButton from './ActionButton.vue'
 import ActionFooter from './ActionFooter.vue'
+import RemovalInterrupted from './RemovalInterrupted.vue'
 
 const library = useLibraryStore()
 const duplicates = useDuplicatesStore()
@@ -21,6 +22,9 @@ const { place } = useSourceLabels('duplicates')
 
 const view = computed(() => removal.view!)
 const running = computed(() => view.value.status === 'removing')
+const interrupted = computed(() => view.value.status === 'interrupted')
+/** Not over yet, so the latest removals are listed instead of a report. */
+const unfinished = computed(() => running.value || interrupted.value)
 
 const where = computed(() => {
   const [first, ...rest] = rows.value.filter(used)
@@ -30,9 +34,14 @@ const where = computed(() => {
 })
 
 const state = computed(() => {
-  const { status, skippedCount } = view.value
+  const { status, skippedCount, notReached } = view.value
   if (status === 'removing') return 'Removing extra copies'
-  const word = { done: 'finished', stopped: 'stopped', failed: 'stopped by MStudio' }
+  if (status === 'interrupted') return 'Interrupted'
+  const word = {
+    done: 'finished',
+    stopped: notReached ? 'ended' : 'stopped',
+    failed: 'stopped by MStudio',
+  }
   const skipped = skippedCount ? ` · ${formatAmount(skippedCount, 'copy', 'copies')} skipped` : ''
   return `Removal ${word[status as keyof typeof word] ?? ''}${skipped}`
 })
@@ -66,21 +75,25 @@ const detail = computed(() => {
 })
 
 const totals = computed(() => {
-  const { removed, removedFiles, removedBytes, skippedCount, extraKept, network } = view.value
-  const files = removedFiles === removed ? '' : ` (${formatAmount(removedFiles, 'file')})`
+  const { recycled, deleted, deletedBytes, recycledBytes, skippedCount, extraKept } = view.value
+  const { notReached, renamed } = view.value
   const found = [
-    { value: formatCount(removed), label: `copies moved to the Recycle Bin${files}` },
-    {
-      value: formatBytes(removedBytes),
-      label: 'in the Recycle Bin · space is freed when you empty it',
-    },
+    { value: formatCount(recycled), label: 'moved to the Recycle Bin' },
+    { value: formatCount(deleted), label: 'deleted permanently' },
     { value: formatCount(skippedCount), label: 'skipped, copies stay' },
+    { value: formatBytes(deletedBytes), label: 'freed now · Recycle Bin not counted' },
   ]
-  if (!running.value) {
-    found.push({ value: formatCount(extraKept), label: 'extra copies you kept' })
+  if (recycledBytes) {
+    found.push({ value: formatBytes(recycledBytes), label: 'waiting in the Recycle Bin' })
   }
-  if (network) {
-    found.push({ value: formatCount(network), label: 'on a network, left in place' })
+  if (!unfinished.value) {
+    found.push({ value: formatCount(extraKept), label: 'extra copies you kept' })
+    if (notReached) {
+      found.push({ value: formatCount(notReached), label: 'not reached, copies stay' })
+    }
+    if (renamed) {
+      found.push({ value: formatCount(renamed), label: 'files waiting to get their names back' })
+    }
   }
   return found
 })
@@ -142,6 +155,8 @@ async function leave(next: 'library' | 'check' | 'setup') {
         </ol>
       </section>
 
+      <RemovalInterrupted v-if="interrupted" />
+
       <dl class="flex shrink-0 flex-wrap gap-x-8 gap-y-1 px-1">
         <div v-for="total in totals" :key="total.label" class="flex flex-col">
           <dt class="order-2 text-xs text-muted">{{ total.label }}</dt>
@@ -150,7 +165,7 @@ async function leave(next: 'library' | 'check' | 'setup') {
       </dl>
 
       <section
-        v-if="running"
+        v-if="unfinished"
         aria-label="Latest first"
         class="min-h-24 grow basis-0 overflow-y-auto rounded-lg border border-line p-4"
       >
@@ -220,6 +235,17 @@ async function leave(next: 'library' | 'check' | 'setup') {
           @click="removal.setPaused(!view.paused)"
         >
           {{ view.paused ? 'Resume' : 'Pause' }}
+        </ActionButton>
+      </template>
+    </ActionFooter>
+    <ActionFooter v-else-if="interrupted">
+      End removal keeps what is already removed. Everything else stays.
+      <template #actions>
+        <ActionButton icon="close" kind="ghost" :disabled="removal.busy" @click="removal.end()">
+          End removal
+        </ActionButton>
+        <ActionButton icon="play" kind="primary" :disabled="removal.busy" @click="removal.resume()">
+          Resume removal
         </ActionButton>
       </template>
     </ActionFooter>

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::library::drives::Reach;
+
 /// What the user has chosen. Saved between runs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
@@ -22,7 +24,7 @@ pub struct Settings {
     pub kept: HashSet<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Part {
     pub path: PathBuf,
     pub size: u64,
@@ -31,7 +33,7 @@ pub struct Part {
 }
 
 /// One item: a file, or all of a stream's files.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unit {
     /// Its own file first.
     pub parts: Vec<Part>,
@@ -139,6 +141,8 @@ pub struct CopyView {
     pub doubtful: bool,
     /// What put the suggested copy first.
     pub reason: Option<&'static str>,
+    /// What removing it could do. Filled in where it is shown.
+    pub reach: Reach,
 }
 
 #[derive(Debug, Serialize)]
@@ -391,6 +395,7 @@ pub fn plan(check: &Check, settings: &Settings) -> Plan {
                     also: check.also.get(&at).cloned().unwrap_or_default(),
                     doubtful: check.doubtful.contains(&at),
                     reason: why.filter(|_| !in_destination && at == suggested),
+                    reach: Reach::default(),
                     key,
                 }
             })

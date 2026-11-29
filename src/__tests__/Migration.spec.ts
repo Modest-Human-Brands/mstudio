@@ -23,6 +23,7 @@ const copy = (key: string, source: number | null, chosen = false): Copy => ({
   also: [],
   doubtful: false,
   reason: null,
+  reach: 'local',
 })
 
 const amount = (count: number, bytes: number) => ({ count, bytes })

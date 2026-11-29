@@ -24,6 +24,8 @@ pub fn run() {
             library::library_thumbnail,
             library::library_open,
             library::library_close,
+            library::library_reveal,
+            library::library_open_outside,
             library::servers::smb_discover,
             library::servers::smb_connect,
             library::servers::smb_add_shares,
@@ -45,7 +47,17 @@ pub fn run() {
             library::migrate::removal::removal_stop,
             library::migrate::removal::removal_close,
             library::migrate::removal::removal_view,
+            library::migrate::removal::removal_resume,
+            library::migrate::removal::removal_end,
+            library::migrate::removal::removal_quit,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && library::migrate::removal::holds_the_window(tauri::Manager::app_handle(window))
+            {
+                api.prevent_close();
+            }
+        })
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(

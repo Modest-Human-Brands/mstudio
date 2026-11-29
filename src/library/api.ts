@@ -45,6 +45,8 @@ export interface Media {
   /** How many files the item is made of. */
   files: number
   version: number
+  /** When it says it was taken, or else when the file last changed. */
+  date: number
   cloud: boolean
 }
 
@@ -108,6 +110,12 @@ export async function openMedia(id: number): Promise<Details> {
 }
 
 export const closeMedia = () => invoke<void>('library_close')
+
+/** Opens File Explorer with the item's file selected. */
+export const revealMedia = (id: number) => invoke<void>('library_reveal', { id })
+
+/** Opens the item's file in the app Windows has set for it. */
+export const openOutside = (id: number) => invoke<void>('library_open_outside', { id })
 
 export interface ScanEvent {
   sourceId: number

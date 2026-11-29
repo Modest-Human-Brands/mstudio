@@ -187,7 +187,7 @@ fn open(item: &Item, id: i64) -> Result<(Details, Option<preview::Opened>), Stri
     }
     // Playing an online-only file would download it.
     if *cloud {
-        return Err("This file is online only. Download it to play it here.".into());
+        return Err("This file is online only. Download it to open it here.".into());
     }
     if !head.is_file() {
         return Err("The file is no longer there. Rescan its source.".into());
@@ -215,11 +215,51 @@ pub async fn library_open(library: State<'_, Arc<Library>>, id: i64) -> Result<D
         return Err("This item is no longer in the library.".into());
     };
     if !library.is_reachable(source) {
-        return Err("Its drive is disconnected. Connect it to play this.".into());
+        return Err("Its drive is disconnected. Connect it to open this.".into());
     }
     let (details, opened) = open(&item, id)?;
     *library.opened.lock().expect("opened item lock") = opened.map(Arc::new);
     Ok(details)
+}
+
+/// An item's own file, if it can be reached. For a stream, its playlist.
+fn find_file(library: &Library, id: i64) -> Result<PathBuf, String> {
+    let (item, source) = {
+        let index = library.index.lock().expect("library index lock");
+        (
+            index.item(id).map_err(message)?,
+            index.file_source(id).map_err(message)?,
+        )
+    };
+    let head = item.and_then(|item| item.files.into_iter().next());
+    let (Some((path, _)), Some(source)) = (head, source) else {
+        return Err("This item is no longer in the library.".into());
+    };
+    if !library.is_reachable(source) {
+        return Err("Its drive is disconnected. Connect it first.".into());
+    }
+    if !path.is_file() {
+        return Err("The file is no longer there. Rescan its source.".into());
+    }
+    Ok(path)
+}
+
+/// Opens File Explorer with the item's file selected.
+#[tauri::command]
+pub async fn library_reveal(library: State<'_, Arc<Library>>, id: i64) -> Result<(), String> {
+    let path = find_file(&library, id)?;
+    tauri::async_runtime::spawn_blocking(move || shell::reveal(&path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// Opens the item's file in the app Windows has set for it.
+#[tauri::command]
+pub async fn library_open_outside(library: State<'_, Arc<Library>>, id: i64) -> Result<(), String> {
+    let path = find_file(&library, id)?;
+    tauri::async_runtime::spawn_blocking(move || shell::open(&path))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -334,6 +374,8 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         paused_marker,
         thumbnails,
     }));
+    // Before anything else can start a removal.
+    migrate::removal::load(&app.state::<Arc<Library>>());
     watch::start(app);
     Ok(())
 }

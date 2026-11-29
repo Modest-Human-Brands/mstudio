@@ -7,7 +7,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::presence::{self, Status};
-use super::{Library, drives, enqueue, thumbnail};
+use super::{Library, drives, enqueue, migrate, thumbnail};
 
 pub const SOURCES_EVENT: &str = "library://sources";
 const LOCAL_EVERY: Duration = Duration::from_secs(5);
@@ -104,11 +104,15 @@ pub fn start(app: &AppHandle) {
                 log::warn!("could not check sources: {error}");
             }
             super::resume(&app, &library, which);
+            // A crash may have left files under other names.
+            migrate::removal::restore_names(&app, &library);
             loop {
                 std::thread::sleep(every);
                 if let Err(error) = check_and_rescan(&app, &library, which) {
                     log::warn!("could not check sources: {error}");
                 }
+                // Does nothing unless files still wait for their names.
+                migrate::removal::restore_names(&app, &library);
             }
         });
     }

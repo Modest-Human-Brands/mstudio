@@ -9,6 +9,9 @@ use super::media::{Header, Kind};
 use super::skip;
 use super::streams::{Candidate, Group};
 
+mod removal;
+pub use removal::{Renamed, SavedItem, SavedRemoval};
+
 const SCHEMA: &str = "
 CREATE TABLE sources (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,6 +137,25 @@ CREATE TABLE settings (
 PRAGMA user_version = 6;
 ";
 
+/// Version 7 saves a removal so it can be resumed, and the files renamed just
+/// before they are deleted so their names can be given back.
+const TO_VERSION_7: &str = "
+CREATE TABLE removal_run (id INTEGER PRIMARY KEY CHECK (id = 1), totals TEXT NOT NULL);
+CREATE TABLE removal_jobs (id INTEGER PRIMARY KEY, job TEXT NOT NULL);
+CREATE TABLE removal_items (
+  id INTEGER PRIMARY KEY,
+  job INTEGER NOT NULL,
+  target TEXT NOT NULL,
+  reason TEXT
+);
+CREATE TABLE removal_renamed (
+  original TEXT PRIMARY KEY,
+  aside TEXT NOT NULL,
+  volume TEXT NOT NULL
+);
+PRAGMA user_version = 7;
+";
+
 /// One file of a library item.
 pub struct ItemPart {
     pub item: i64,
@@ -243,6 +265,9 @@ pub struct MediaRow {
     pub files: i64,
     /// Changes when the file changes, so old thumbnails are not reused.
     pub version: i64,
+    /// When a photo or video says it was taken, or else when the file last
+    /// changed, in milliseconds. For sorting.
+    pub date: i64,
     pub cloud: bool,
 }
 
@@ -313,6 +338,9 @@ impl Index {
         }
         if version < 6 {
             conn.execute_batch(&format!("BEGIN; {TO_VERSION_6} COMMIT;"))?;
+        }
+        if version < 7 {
+            conn.execute_batch(&format!("BEGIN; {TO_VERSION_7} COMMIT;"))?;
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { conn })
@@ -486,6 +514,16 @@ impl Index {
     }
 
     /// The drive and folder of one source, without counting its files.
+    /// Each source's folder and the drive it is on.
+    pub fn source_folders(&self) -> rusqlite::Result<Vec<(PathBuf, String)>> {
+        self.conn
+            .prepare_cached("SELECT path, volume FROM sources")?
+            .query_map([], |row| {
+                Ok((PathBuf::from(row.get::<_, String>(0)?), row.get(1)?))
+            })?
+            .collect()
+    }
+
     pub fn source_target(&self, id: i64) -> rusqlite::Result<Option<Target>> {
         self.conn
             .query_row(
@@ -676,7 +714,8 @@ impl Index {
                    IIF(f.stream IS NULL, f.height, f.stream_height),
                    f.modified, f.cloud, f.source_id,
                    IIF(f.stream IS NULL, f.duration, f.stream_duration),
-                   f.stream, f.incomplete, 1 + COALESCE(p.files, 0)
+                   f.stream, f.incomplete, 1 + COALESCE(p.files, 0),
+                   COALESCE(f.taken, f.modified)
                  FROM files f LEFT JOIN
                    (SELECT part_of, SUM(size) AS size, COUNT(*) AS files
                     FROM files WHERE part_of IS NOT NULL GROUP BY part_of) p
@@ -711,6 +750,7 @@ impl Index {
                         .collect(),
                     incomplete: row.get(11)?,
                     files: row.get(12)?,
+                    date: row.get(13)?,
                 })
             })?
             .collect()

@@ -32,6 +32,15 @@ const TAGS: Record<Fate | SendFate, { label: string; tone: string }> = {
   stays: { label: 'STAYS', tone: 'text-warning' },
 }
 
+const REMOVAL_NOTES: Record<Copy['reach'], { text: string; tone: string }> = {
+  local: { text: 'Goes to the Recycle Bin, if this drive has one', tone: 'text-body' },
+  removable: {
+    text: 'USB or SD card · deleted permanently if Windows can’t use a Recycle Bin',
+    tone: 'text-warning',
+  },
+  network: { text: 'Deleted permanently · this share has no Recycle Bin', tone: 'text-warning' },
+}
+
 /** What a move would do with this copy. */
 function outcome() {
   const { copy, fate, inDestination } = props
@@ -56,10 +65,7 @@ function outcome() {
 /** What removing would do with this copy in Duplicates. */
 function removal() {
   if (props.fate !== 'remove') return null
-  // A mapped network drive looks local here. The confirmation tells them apart.
-  return props.copy.folder.startsWith('\\\\')
-    ? { text: 'On a network, which has no Recycle Bin · it stays for now', tone: 'text-warning' }
-    : { text: 'Goes to the Recycle Bin, if this drive has one', tone: 'text-body' }
+  return REMOVAL_NOTES[props.copy.reach]
 }
 
 const notes = computed(() => {

@@ -1,59 +1,86 @@
-//! Removes the unticked copies Duplicates found, only ever to the Recycle Bin.
+//! Removes the unticked copies Duplicates found.
 //!
 //! The list is made here from a check's results and the saved ticks. Just
 //! before a copy goes, a ticked copy of it and the copy itself are looked at
 //! again and the ends of both are read. Anything in doubt stays.
+//!
+//! Copies go to the Recycle Bin. They are deleted for good only on a network,
+//! which has none, and on a USB stick or card where Windows cannot use one.
+//! The user is told of both before confirming.
+//!
+//! The confirmed list is saved. If a drive or share goes away, or MStudio
+//! closes, nothing more is removed until the user resumes.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::plan::{self, Check, Settings, Unit};
 use super::{Flow, REPORT_EVERY, Status as CheckStatus, files, view_settings};
+use crate::library::db::{Renamed, SavedItem, SavedRemoval};
+use crate::library::drives::{self, Reach};
 use crate::library::recycle::{self, Refused};
-use crate::library::skip::attributes;
-use crate::library::{Library, SOURCES_EVENT, drives, smb, thumbnail};
+use crate::library::skip::{self, attributes};
+use crate::library::{Library, SOURCES_EVENT, thumbnail};
+
+mod erase;
+mod names;
 
 const CHANGED: &str = "removal://changed";
 /// How many finished groups are listed while it runs.
 const LISTED: usize = 50;
+
+/// A copy to remove, and what the user was told removing it could do.
+#[derive(Clone, Serialize, Deserialize)]
+struct Target {
+    /// Its number on the confirmed list.
+    #[serde(skip)]
+    id: i64,
+    unit: Unit,
+    reach: Reach,
+}
 
 /// One group's copies to remove, and the ticked copies that stay.
 #[derive(Clone)]
 struct Job {
     name: String,
     keep: Arc<Vec<Unit>>,
-    remove: Vec<Unit>,
+    remove: Vec<Target>,
 }
 
 /// What a removal would do now.
 #[derive(Default)]
 struct Wanted {
     jobs: Vec<Job>,
-    /// Unticked copies on a network, which has no Recycle Bin.
-    network: Vec<Unit>,
-    /// Other unticked copies that cannot safely go.
+    /// Unticked copies that cannot safely go.
     held: u64,
     kept: u64,
     /// Ticked copies beyond the one each group needs.
     extra_kept: u64,
 }
 
-/// A network has no Recycle Bin, so Windows is not even asked about one.
-fn is_network(unit: &Unit) -> bool {
-    unit.parts.iter().any(|part| {
-        let path = part.path.to_string_lossy();
-        smb::host_of(&path).is_some() || drives::is_network(&path)
-    })
+/// What removing a copy could do. Files in different kinds of place are
+/// treated as local, which never deletes.
+fn reach_now(unit: &Unit) -> Reach {
+    let mut found = unit
+        .parts
+        .iter()
+        .map(|part| drives::reach_of(&part.path.to_string_lossy()));
+    let first = found.next().unwrap_or_default();
+    if found.all(|other| other == first) {
+        first
+    } else {
+        Reach::Local
+    }
 }
 
 /// Follows the same rules as the screen: a group with no tick keeps the
 /// suggested copy.
-fn wanted(check: &Check, settings: &Settings, network: &dyn Fn(&Unit) -> bool) -> Wanted {
+fn wanted(check: &Check, settings: &Settings, reach: &dyn Fn(&Unit) -> Reach) -> Wanted {
     let units: HashMap<String, usize> = check
         .found
         .iter()
@@ -91,10 +118,10 @@ fn wanted(check: &Check, settings: &Settings, network: &dyn Fn(&Unit) -> bool) -
             }
             if keep.is_empty() || !copy.online || copy.doubtful {
                 wanted.held += 1;
-            } else if network(unit(&copy.key)) {
-                wanted.network.push(unit(&copy.key).clone());
             } else {
-                remove.push(unit(&copy.key).clone());
+                let unit = unit(&copy.key).clone();
+                let reach = reach(&unit);
+                remove.push(Target { id: 0, unit, reach });
             }
         }
         if !remove.is_empty() {
@@ -105,19 +132,35 @@ fn wanted(check: &Check, settings: &Settings, network: &dyn Fn(&Unit) -> bool) -
             });
         }
     }
+    for (id, target) in wanted
+        .jobs
+        .iter_mut()
+        .flat_map(|job| &mut job.remove)
+        .enumerate()
+    {
+        target.id = id as i64;
+    }
     wanted
 }
 
-/// Changes if anything to be removed or kept for it changes.
+/// Changes if anything to be removed or kept for it changes, or what removing
+/// it could do.
 fn token(jobs: &[Job]) -> String {
     let mut hasher = blake3::Hasher::new();
+    let mut add = |mark: u8, unit: &Unit| {
+        hasher.update(&[mark]);
+        hasher.update(unit.key().as_bytes());
+        hasher.update(&[0]);
+    };
     for job in jobs {
-        for (mark, units) in [(b'k', job.keep.as_slice()), (b'r', &job.remove)] {
-            for unit in units {
-                hasher.update(&[mark]);
-                hasher.update(unit.key().as_bytes());
-                hasher.update(&[0]);
-            }
+        job.keep.iter().for_each(|unit| add(b'k', unit));
+        for target in &job.remove {
+            let mark = match target.reach {
+                Reach::Local => b'l',
+                Reach::Removable => b'r',
+                Reach::Network => b'n',
+            };
+            add(mark, &target.unit);
         }
     }
     hasher.finalize().to_hex().to_string()
@@ -158,19 +201,37 @@ pub struct Preview {
     token: String,
     groups: u64,
     copies: u64,
+    bytes: u64,
+    /// Only ever to the Recycle Bin.
     recycle: Tally,
+    /// Deleted for good if Windows cannot use a Recycle Bin.
+    removable: Tally,
+    /// Deleted for good.
     network: Tally,
     held: u64,
     kept: u64,
 }
 
+fn targets(jobs: &[Job]) -> impl Iterator<Item = &Target> {
+    jobs.iter().flat_map(|job| &job.remove)
+}
+
 fn preview_of(wanted: &Wanted) -> Preview {
+    let on = |reach| {
+        tally(
+            targets(&wanted.jobs)
+                .filter(move |target| target.reach == reach)
+                .map(|target| &target.unit),
+        )
+    };
     Preview {
         token: token(&wanted.jobs),
         groups: wanted.jobs.len() as u64,
-        copies: wanted.jobs.iter().map(|job| job.remove.len() as u64).sum(),
-        recycle: tally(wanted.jobs.iter().flat_map(|job| &job.remove)),
-        network: tally(wanted.network.iter()),
+        copies: targets(&wanted.jobs).count() as u64,
+        bytes: targets(&wanted.jobs).map(|target| target.unit.size()).sum(),
+        recycle: on(Reach::Local),
+        removable: on(Reach::Removable),
+        network: on(Reach::Network),
         held: wanted.held,
         kept: wanted.kept,
     }
@@ -186,6 +247,10 @@ enum Skip {
     SameFile,
     Different,
     Unreadable,
+    /// It is not in the kind of place the user was told about.
+    Moved,
+    /// No source of the library holds it any more.
+    NotInLibrary,
     Refused(Refused),
 }
 
@@ -199,6 +264,8 @@ impl Skip {
             Self::SameFile => "it is the same file as the kept copy".into(),
             Self::Different => "it no longer matches the kept copy".into(),
             Self::Unreadable => "it could not be read".into(),
+            Self::Moved => "its drive changed after you confirmed, so it stays".into(),
+            Self::NotInLibrary => "its source was removed from the library, so it stays".into(),
             Self::Refused(Refused::NoRecycleBin) => {
                 "Windows can’t put it in the Recycle Bin (there is none, or it is too big)".into()
             }
@@ -241,8 +308,21 @@ fn samples(unit: &Unit) -> Result<Vec<super::Hash>, Skip> {
         .map_err(|_| Skip::Unreadable)
 }
 
+/// A ticked copy that was just seen to match.
+struct Match<'a> {
+    kept: &'a Unit,
+    samples: Vec<super::Hash>,
+}
+
+impl Match<'_> {
+    /// Still there and the same.
+    fn holds(&self) -> bool {
+        unchanged(self.kept).is_ok() && samples(self.kept).is_ok_and(|now| now == self.samples)
+    }
+}
+
 /// Looks again at a copy and at a ticked copy that stays in its place.
-fn verify(unit: &Unit, keep: &[Unit]) -> Result<(), Skip> {
+fn verify<'a>(unit: &Unit, keep: &'a [Unit]) -> Result<Match<'a>, Skip> {
     unchanged(unit)?;
     // None of its files may be one of a ticked copy's, by any address.
     let identities: HashSet<_> = keep
@@ -269,7 +349,7 @@ fn verify(unit: &Unit, keep: &[Unit]) -> Result<(), Skip> {
             continue;
         }
         match samples(kept) {
-            Ok(found) if found == own => return Ok(()),
+            Ok(found) if found == own => return Ok(Match { kept, samples: own }),
             Ok(_) => problem = Skip::Different,
             Err(_) => {}
         }
@@ -283,12 +363,14 @@ enum Status {
     #[default]
     Idle,
     Removing,
+    /// Waits for the user to resume or end it.
+    Interrupted,
     Done,
     Stopped,
     Failed,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     ok: bool,
     text: String,
@@ -302,26 +384,78 @@ struct Skipped {
     job: Job,
 }
 
+impl Skipped {
+    /// A job holding only the copy that was skipped.
+    fn new(job: &Job, target: &Target, reason: String) -> Self {
+        Self {
+            id: target.id as u64,
+            name: target.unit.name.clone(),
+            folder: target
+                .unit
+                .path()
+                .parent()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            reason,
+            job: Job {
+                name: job.name.clone(),
+                keep: job.keep.clone(),
+                remove: vec![target.clone()],
+            },
+        }
+    }
+}
+
+/// The counts of a removal, saved with its list.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Totals {
+    done: u64,
+    total: u64,
+    done_bytes: u64,
+    total_bytes: u64,
+    /// Copies wholly in the Recycle Bin.
+    recycled: u64,
+    recycled_files: u64,
+    recycled_bytes: u64,
+    /// Copies of which at least one file was deleted for good.
+    deleted: u64,
+    deleted_files: u64,
+    deleted_bytes: u64,
+    extra_kept: u64,
+    /// The newest first.
+    recent: VecDeque<Entry>,
+    /// The drive or share that stopped answering. None if MStudio closed.
+    lost: Option<String>,
+}
+
+impl Totals {
+    fn note(&mut self, ok: bool, text: String) {
+        self.recent.push_front(Entry { ok, text });
+        self.recent.truncate(LISTED);
+    }
+}
+
 #[derive(Default)]
 struct Progress {
     status: Status,
     paused: bool,
     stop: bool,
+    /// MStudio is to close once the copy being removed is done.
+    quit: bool,
     /// True while a ticked copy is being looked at, not yet removing.
     checking: bool,
     now: String,
-    done: u64,
-    total: u64,
-    done_bytes: u64,
-    total_bytes: u64,
-    removed: u64,
-    removed_files: u64,
-    removed_bytes: u64,
-    network: u64,
-    extra_kept: u64,
+    totals: Totals,
     skipped: Vec<Skipped>,
-    next_id: u64,
-    recent: VecDeque<Entry>,
+    /// While interrupted: what has not been reached.
+    waiting: Vec<Job>,
+    /// Copies a removal that was ended never reached.
+    not_reached: u64,
+    /// Files that got their names back since MStudio started.
+    restored: u64,
+    /// Files that still wait for their names.
+    renamed: u64,
     error: Option<String>,
     started: Option<Instant>,
     /// Milliseconds it ran, once it has ended.
@@ -333,6 +467,8 @@ pub struct Removal {
     progress: Mutex<Progress>,
     /// Signalled when it is resumed or stopped.
     changed: Condvar,
+    /// Held while files may be waiting under other names on purpose.
+    names: Mutex<()>,
 }
 
 impl Removal {
@@ -353,29 +489,259 @@ impl Removal {
         !progress.stop
     }
 
+    pub fn is_interrupted(&self) -> bool {
+        self.lock().status == Status::Interrupted
+    }
+
     /// Claims the one removal that may run.
-    fn begin(&self, jobs: &[Job], change: impl FnOnce(&mut Progress)) -> Result<(), String> {
+    fn begin(&self, change: impl FnOnce(&mut Progress)) -> Result<(), String> {
         let mut progress = self.lock();
-        if progress.status == Status::Removing {
-            return Err("A removal is already running.".into());
+        match progress.status {
+            Status::Removing => return Err("A removal is already running.".into()),
+            Status::Interrupted => {
+                return Err("A removal was interrupted. Resume or end it first.".into());
+            }
+            _ => {}
         }
         change(&mut progress);
-        progress.status = Status::Removing;
-        progress.paused = false;
-        progress.stop = false;
-        progress.error = None;
-        progress.recent.clear();
-        progress.done = 0;
-        progress.done_bytes = 0;
-        progress.total = jobs.iter().map(|job| job.remove.len() as u64).sum();
-        progress.total_bytes = jobs
-            .iter()
-            .flat_map(|job| &job.remove)
-            .map(Unit::size)
-            .sum();
-        progress.started = Some(Instant::now());
+        progress.run();
         Ok(())
     }
+}
+
+impl Progress {
+    fn run(&mut self) {
+        self.status = Status::Removing;
+        self.paused = false;
+        self.stop = false;
+        self.quit = false;
+        self.error = None;
+        self.started = Some(Instant::now());
+    }
+
+    /// Counts the given jobs as everything that is to be done.
+    fn expect(&mut self, jobs: &[Job]) {
+        self.totals.done = 0;
+        self.totals.done_bytes = 0;
+        self.totals.total = targets(jobs).count() as u64;
+        self.totals.total_bytes = targets(jobs).map(|target| target.unit.size()).sum();
+        self.totals.recent.clear();
+        self.totals.lost = None;
+    }
+}
+
+fn text<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|error| format!("Could not save the removal: {error}"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedJob {
+    name: String,
+    keep: Vec<Unit>,
+}
+
+/// Puts the whole list on disk before anything is removed: what is to be done,
+/// and what was skipped before.
+fn save(library: &Library, jobs: &[Job]) -> Result<(), String> {
+    let (totals, skipped): (Totals, Vec<(Job, String)>) = {
+        let progress = library.removal.lock();
+        let skipped = progress
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.job.clone(), skipped.reason.clone()))
+            .collect();
+        (progress.totals.clone(), skipped)
+    };
+    let mut saved = SavedRemoval {
+        totals: text(&totals)?,
+        jobs: Vec::new(),
+        items: Vec::new(),
+    };
+    // Each group's kept copies are saved once, however many copies go.
+    let mut known: HashMap<*const Vec<Unit>, i64> = HashMap::new();
+    let waiting = jobs.iter().map(|job| (job, None));
+    let before = skipped.iter().map(|(job, reason)| (job, Some(reason)));
+    for (job, reason) in waiting.chain(before) {
+        let next = known.len() as i64;
+        let number = match known.get(&Arc::as_ptr(&job.keep)) {
+            Some(&number) => number,
+            None => {
+                let group = SavedJob {
+                    name: job.name.clone(),
+                    keep: job.keep.as_ref().clone(),
+                };
+                saved.jobs.push((next, text(&group)?));
+                known.insert(Arc::as_ptr(&job.keep), next);
+                next
+            }
+        };
+        for target in &job.remove {
+            saved.items.push(SavedItem {
+                id: target.id,
+                job: number,
+                target: text(target)?,
+                reason: reason.cloned(),
+            });
+        }
+    }
+    library
+        .index
+        .lock()
+        .expect("library index lock")
+        .save_removal(&saved)
+        .map_err(|error| format!("Could not save the removal: {error}"))
+}
+
+/// The jobs not yet reached and the copies skipped, as saved.
+fn read(saved: SavedRemoval) -> Result<(Totals, Vec<Job>, Vec<Skipped>), serde_json::Error> {
+    let totals = serde_json::from_str(&saved.totals)?;
+    let mut groups = HashMap::new();
+    for (number, group) in saved.jobs {
+        let group: SavedJob = serde_json::from_str(&group)?;
+        let job = Job {
+            name: group.name,
+            keep: Arc::new(group.keep),
+            remove: Vec::new(),
+        };
+        groups.insert(number, job);
+    }
+    let mut waiting: Vec<(i64, Job)> = Vec::new();
+    let mut skipped = Vec::new();
+    for item in saved.items {
+        let mut target: Target = serde_json::from_str(&item.target)?;
+        target.id = item.id;
+        let Some(group) = groups.get(&item.job) else {
+            continue;
+        };
+        match item.reason {
+            Some(reason) => skipped.push(Skipped::new(group, &target, reason)),
+            None => match waiting.last_mut() {
+                Some((number, job)) if *number == item.job => job.remove.push(target),
+                _ => {
+                    let mut job = group.clone();
+                    job.remove.push(target);
+                    waiting.push((item.job, job));
+                }
+            },
+        }
+    }
+    let jobs = waiting.into_iter().map(|(_, job)| job).collect();
+    Ok((totals, jobs, skipped))
+}
+
+/// Takes up a removal that was saved and not finished, as interrupted.
+pub fn load(library: &Library) {
+    let saved = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .saved_removal();
+    let found = match saved {
+        Ok(None) => return,
+        Ok(Some(saved)) => read(saved).map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    match found {
+        Ok((totals, waiting, skipped)) => {
+            let mut progress = library.removal.lock();
+            *progress = Progress {
+                status: Status::Interrupted,
+                totals,
+                waiting,
+                skipped,
+                ..Progress::default()
+            };
+        }
+        // Nothing is removed from a list that cannot be read.
+        Err(error) => log::warn!("could not read the interrupted removal: {error}"),
+    }
+}
+
+fn clear(library: &Library) {
+    let result = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .clear_removal();
+    if let Err(error) = result {
+        log::warn!("could not forget the finished removal: {error}");
+    }
+}
+
+/// Puts on record what became of one copy.
+fn record(library: &Library, id: i64, reason: Option<&str>) {
+    let totals = text(&library.removal.lock().totals);
+    let result = totals.and_then(|totals| {
+        library
+            .index
+            .lock()
+            .expect("library index lock")
+            .finish_removal_item(id, reason, &totals)
+            .map_err(|error| error.to_string())
+    });
+    if let Err(error) = result {
+        log::warn!("could not save the removal's progress: {error}");
+    }
+}
+
+/// The record of files renamed on one drive.
+struct Names<'a> {
+    library: &'a Library,
+    volume: &'a str,
+}
+
+impl erase::Record for Names<'_> {
+    fn renaming(&self, files: &[(&Path, &Path)]) -> bool {
+        let files: Vec<Renamed> = files
+            .iter()
+            .filter_map(|(original, aside)| {
+                Some(Renamed {
+                    original: original.to_str()?.into(),
+                    aside: aside.to_str()?.into(),
+                    volume: self.volume.into(),
+                })
+            })
+            .collect();
+        let result = self
+            .library
+            .index
+            .lock()
+            .expect("library index lock")
+            .note_renames(&files);
+        result.is_ok()
+    }
+
+    fn settled(&self, files: &[&Path]) {
+        let originals: Vec<String> = files
+            .iter()
+            .filter_map(|path| Some(path.to_str()?.into()))
+            .collect();
+        let result = self
+            .library
+            .index
+            .lock()
+            .expect("library index lock")
+            .settle_renames(&originals);
+        if let Err(error) = result {
+            log::warn!("could not record the renamed files: {error}");
+        }
+    }
+}
+
+/// True while the drive or share holding a path answers, and is the drive it was.
+fn is_connected(path: &Path, volume: &str) -> bool {
+    let place = match files::server_of(path) {
+        Some(server) => format!(r"\\{}\{}\", server.host, server.share),
+        None => {
+            let start: String = path.to_string_lossy().chars().take(2).collect();
+            format!(r"{start}\")
+        }
+    };
+    if cfg!(windows) && std::fs::metadata(place).is_err() {
+        return false;
+    }
+    // Another disk may now have the letter.
+    volume.is_empty() || drives::volume_of(&path.to_string_lossy()) == volume
 }
 
 /// Forgets removed files, so the library stops showing them.
@@ -395,14 +761,126 @@ fn forget(library: &Library, unit: &Unit, files: usize) {
     }
 }
 
-/// Carries out the jobs. `bin` moves one file to the Recycle Bin.
-fn carry_out(
+/// What carrying out asks of Windows.
+struct System<'a> {
+    /// Moves one file to the Recycle Bin.
+    bin: &'a dyn Fn(&Path) -> Result<(), Refused>,
+    reach: &'a dyn Fn(&Unit) -> Reach,
+    /// Whether a copy's drive or share answers. Asked only after a failure.
+    connected: &'a dyn Fn(&Unit) -> bool,
+}
+
+/// The place that went away, if that is why a copy could not be removed.
+fn lost(unit: &Unit, keep: &[Unit], system: &System) -> Option<String> {
+    if !(system.connected)(unit) {
+        return Some(place_of(unit));
+    }
+    if keep.iter().any(|kept| (system.connected)(kept)) {
+        return None;
+    }
+    keep.first().map(place_of)
+}
+
+/// How many of a copy's files went each way, from the first.
+#[derive(Default)]
+struct Gone {
+    recycled: usize,
+    deleted: usize,
+}
+
+impl Gone {
+    fn files(&self) -> usize {
+        self.recycled + self.deleted
+    }
+}
+
+/// True if a source still holds every file of a copy. A source added around
+/// the one it was found on counts.
+fn is_in_library(library: &Library, unit: &Unit) -> bool {
+    let sources = library
+        .index
+        .lock()
+        .expect("library index lock")
+        .source_folders();
+    let Ok(sources) = sources else {
+        return false;
+    };
+    // A stream's many files share a few folders, each looked at once.
+    let folders: HashSet<&Path> = unit
+        .parts
+        .iter()
+        .filter_map(|part| part.path.parent())
+        .collect();
+    folders.into_iter().all(|folder| {
+        sources
+            .iter()
+            .any(|(source, volume)| *volume == unit.volume && skip::covers(source, folder))
+    })
+}
+
+/// Removes one copy the way the user was told, after looking at it again.
+fn remove(
     library: &Library,
-    jobs: Vec<Job>,
-    bin: &dyn Fn(&Path) -> Result<(), Refused>,
-    report: &dyn Fn(),
-) {
+    target: &Target,
+    keep: &[Unit],
+    system: &System,
+    removing: &dyn Fn(),
+) -> (Gone, Result<(), Skip>) {
+    let mut gone = Gone::default();
+    let unit = &target.unit;
+    // A source may have been removed while the removal waited.
+    if !is_in_library(library, unit) {
+        return (gone, Err(Skip::NotInLibrary));
+    }
+    let found = match verify(unit, keep) {
+        Ok(found) => found,
+        Err(skip) => return (gone, Err(skip)),
+    };
+    if (system.reach)(unit) != target.reach {
+        return (gone, Err(Skip::Moved));
+    }
+    removing();
+    if target.reach != Reach::Network {
+        for part in &unit.parts {
+            match (system.bin)(&part.path) {
+                Ok(()) => gone.recycled += 1,
+                // Only this refusal, and only here, leads to deleting.
+                Err(Refused::NoRecycleBin) if target.reach == Reach::Removable => break,
+                Err(refused) => return (gone, Err(Skip::Refused(refused))),
+            }
+        }
+    }
+    if gone.recycled == unit.parts.len() {
+        return (gone, Ok(()));
+    }
+    let names = Names {
+        library,
+        volume: &unit.volume,
+    };
+    let (deleted, result) = erase::erase(&unit.parts[gone.recycled..], &names, &|| found.holds());
+    gone.deleted = deleted;
+    let result = result.map_err(|failure| match failure {
+        erase::Failure::SameFile => Skip::SameFile,
+        erase::Failure::Refused(refused) => Skip::Refused(refused),
+    });
+    (gone, result)
+}
+
+/// True if none of a copy's files is there any more.
+fn is_gone(unit: &Unit) -> bool {
+    unit.parts.iter().all(|part| {
+        matches!(
+            std::fs::symlink_metadata(&part.path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    })
+}
+
+/// Carries out the jobs. A resumed list may start with a copy that was removed
+/// just before the interruption.
+fn carry_out(library: &Library, jobs: Vec<Job>, system: &System, resumed: bool, report: &dyn Fn()) {
     let removal = &library.removal;
+    let names = removal.names.lock().expect("renamed files lock");
     let mut reported = Instant::now();
     let mut tell = |at_once: bool| {
         if at_once || reported.elapsed() >= REPORT_EVERY {
@@ -412,10 +890,19 @@ fn carry_out(
     };
     let mut ended = Status::Done;
     'jobs: for job in jobs {
-        let mut gone = 0;
-        for unit in &job.remove {
+        let mut finished = 0;
+        for target in &job.remove {
+            let unit = &target.unit;
+            // While paused, the counts shown must be the latest.
+            if removal.lock().paused {
+                tell(true);
+            }
             if !removal.proceed() {
-                ended = Status::Stopped;
+                ended = if removal.lock().quit {
+                    Status::Interrupted
+                } else {
+                    Status::Stopped
+                };
                 break 'jobs;
             }
             {
@@ -424,92 +911,132 @@ fn carry_out(
                 progress.now = unit.path().to_string_lossy().into_owned();
             }
             tell(false);
-            let mut files = 0;
-            let result = verify(unit, &job.keep).and_then(|()| {
-                removal.lock().checking = false;
-                for part in &unit.parts {
-                    bin(&part.path).map_err(Skip::Refused)?;
-                    files += 1;
+            if resumed && is_gone(unit) && (system.connected)(unit) {
+                forget(library, unit, unit.parts.len());
+                {
+                    let mut progress = removal.lock();
+                    progress.totals.done += 1;
+                    progress.totals.done_bytes += unit.size();
+                    let text = format!("{} · already removed before the interruption", unit.name);
+                    progress.totals.note(true, text);
                 }
-                Ok(())
+                record(library, target.id, None);
+                continue;
+            }
+            let (gone, result) = remove(library, target, &job.keep, system, &|| {
+                removal.lock().checking = false;
             });
+            // A lost drive stops everything. The copy waits, unless part of it
+            // is already gone.
+            let away = match &result {
+                Err(skip) if *skip != Skip::Refused(Refused::DeletedPermanently) => {
+                    lost(unit, &job.keep, system)
+                }
+                _ => None,
+            };
+            if away.is_some() && gone.files() == 0 {
+                removal.lock().totals.lost = away;
+                ended = Status::Interrupted;
+                break 'jobs;
+            }
+            let files = gone.files();
             if files > 0 {
                 forget(library, unit, files);
             }
+            let size = |parts: &[plan::Part]| parts.iter().map(|part| part.size).sum::<u64>();
             let mut progress = removal.lock();
-            progress.done += 1;
-            progress.done_bytes += unit.size();
-            progress.removed_files += files as u64;
-            progress.removed_bytes += unit.parts[..files]
-                .iter()
-                .map(|part| part.size)
-                .sum::<u64>();
+            let totals = &mut progress.totals;
+            totals.done += 1;
+            totals.done_bytes += unit.size();
+            totals.recycled_files += gone.recycled as u64;
+            totals.recycled_bytes += size(&unit.parts[..gone.recycled]);
+            totals.deleted_files += gone.deleted as u64;
+            totals.deleted_bytes += size(&unit.parts[gone.recycled..files]);
+            if gone.deleted > 0 {
+                totals.deleted += 1;
+            } else if result.is_ok() {
+                totals.recycled += 1;
+            }
+            let mut why = None;
+            let mut failed = false;
             match result {
-                Ok(()) => {
-                    progress.removed += 1;
-                    gone += 1;
-                }
+                Ok(()) => finished += 1,
                 Err(skip) => {
                     let mut reason = skip.reason();
                     if files > 0 {
                         reason = format!(
-                            "{files} of {} files went to the Recycle Bin; the rest stay: {reason}",
+                            "{files} of {} files were removed; the rest stay: {reason}",
                             unit.parts.len()
                         );
                     }
-                    progress.recent.push_front(Entry {
-                        ok: false,
-                        text: format!("{} · skipped: {reason} · it stays", unit.name),
-                    });
-                    let id = progress.next_id;
-                    progress.next_id += 1;
-                    progress.skipped.push(Skipped {
-                        id,
-                        name: unit.name.clone(),
-                        folder: unit
-                            .path()
-                            .parent()
-                            .map(|folder| folder.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        reason,
-                        job: Job {
-                            name: job.name.clone(),
-                            keep: job.keep.clone(),
-                            remove: vec![unit.clone()],
-                        },
-                    });
+                    progress.totals.note(
+                        false,
+                        format!("{} · skipped: {reason} · it stays", unit.name),
+                    );
+                    progress
+                        .skipped
+                        .push(Skipped::new(&job, target, reason.clone()));
+                    why = Some(reason);
                     if skip == Skip::Refused(Refused::DeletedPermanently) {
-                        ended = Status::Failed;
+                        failed = true;
                         progress.error = Some(format!(
                             "MStudio stopped: Windows deleted {} without using the Recycle Bin. \
                              Nothing more was removed.",
                             unit.path().display()
                         ));
-                        break 'jobs;
                     }
                 }
             }
-            progress.recent.truncate(LISTED);
+            drop(progress);
+            record(library, target.id, why.as_deref());
+            if failed {
+                ended = Status::Failed;
+                break 'jobs;
+            }
+            if away.is_some() {
+                removal.lock().totals.lost = away;
+                ended = Status::Interrupted;
+                break 'jobs;
+            }
         }
-        if gone > 0 {
-            let copies = if gone == 1 { "copy" } else { "copies" };
-            let mut progress = removal.lock();
-            progress.recent.push_front(Entry {
-                ok: true,
-                text: format!(
-                    "{} · kept copy checked · {gone} extra {copies} removed",
-                    job.name
-                ),
-            });
-            progress.recent.truncate(LISTED);
+        if finished > 0 {
+            let copies = if finished == 1 { "copy" } else { "copies" };
+            let text = format!(
+                "{} · kept copy checked · {finished} extra {copies} removed",
+                job.name
+            );
+            removal.lock().totals.note(true, text);
         }
         tell(false);
     }
     // The results list copies that are gone now.
     library.reset_checks();
+    if ended == Status::Interrupted {
+        // What is still to do is read back from the saved list.
+        let totals = text(&removal.lock().totals);
+        let saved = {
+            let mut index = library.index.lock().expect("library index lock");
+            if let Ok(totals) = totals
+                && let Err(error) = index.set_removal_totals(&totals)
+            {
+                log::warn!("could not save the removal's progress: {error}");
+            }
+            index.saved_removal()
+        };
+        let waiting = saved
+            .ok()
+            .flatten()
+            .and_then(|saved| read(saved).ok())
+            .map(|(_, waiting, _)| waiting);
+        removal.lock().waiting = waiting.unwrap_or_default();
+    } else {
+        clear(library);
+    }
+    drop(names);
     {
         let mut progress = removal.lock();
         progress.status = ended;
+        progress.paused = false;
         progress.now.clear();
         progress.took = progress
             .started
@@ -518,18 +1045,63 @@ fn carry_out(
     tell(true);
 }
 
-fn spawn(app: AppHandle, library: Arc<Library>, jobs: Vec<Job>) {
+fn tell(app: &AppHandle) {
+    if let Err(error) = app.emit(CHANGED, ()) {
+        log::warn!("could not report the removal: {error}");
+    }
+}
+
+/// Gives names back where it can, and keeps count for the interrupted screen.
+pub fn restore_names(app: &AppHandle, library: &Library) {
+    if library.removal.is_running() {
+        return;
+    }
+    let settled = names::restore(library, &is_connected);
+    let changed = {
+        let mut progress = library.removal.lock();
+        let changed = settled.restored > 0 || progress.renamed != settled.waiting;
+        progress.restored += settled.restored;
+        progress.renamed = settled.waiting;
+        changed
+    };
+    if changed {
+        tell(app);
+    }
+}
+
+fn spawn(app: AppHandle, library: Arc<Library>, jobs: Vec<Job>, resumed: bool) {
     std::thread::spawn(move || {
-        let report = || {
-            if let Err(error) = app.emit(CHANGED, ()) {
-                log::warn!("could not report the removal: {error}");
-            }
+        let report = || tell(&app);
+        let system = System {
+            bin: &recycle::recycle,
+            reach: &reach_now,
+            connected: &|unit| is_connected(unit.path(), &unit.volume),
         };
-        carry_out(&library, jobs, &recycle::recycle, &report);
+        carry_out(&library, jobs, &system, resumed, &report);
+        if library.removal.lock().quit {
+            app.exit(0);
+            return;
+        }
+        if library.removal.is_interrupted() {
+            restore_names(&app, &library);
+        }
         if let Err(error) = app.emit(SOURCES_EVENT, ()) {
             log::warn!("could not report the library change: {error}");
         }
     });
+}
+
+/// Closing the window while a removal runs asks the user first. Returns true
+/// if the window must stay for now.
+pub fn holds_the_window(app: &AppHandle) -> bool {
+    let running = app
+        .try_state::<Arc<Library>>()
+        .is_some_and(|library| library.removal.is_running());
+    if running && let Err(error) = app.emit("removal://close-asked", ()) {
+        log::warn!("could not ask about closing: {error}");
+        return false;
+    }
+    running
 }
 
 /// One long task at a time.
@@ -552,7 +1124,7 @@ fn find_wanted(library: &Library) -> Result<Wanted, String> {
         .check
         .as_ref()
         .ok_or("There are no results to remove from. Check again.")?;
-    Ok(wanted(check, &settings, &is_network))
+    Ok(wanted(check, &settings, &reach_now))
 }
 
 #[tauri::command]
@@ -574,27 +1146,39 @@ pub async fn removal_start(
     if wanted.jobs.is_empty() {
         return Err("There is nothing that can be removed.".into());
     }
-    let network = wanted.network.len() as u64;
-    let extra_kept = wanted.extra_kept;
-    library.removal.begin(&wanted.jobs, |progress| {
-        *progress = Progress {
-            network,
-            extra_kept,
-            ..Progress::default()
-        };
-    })?;
+    begin(&library, &wanted)?;
     // The viewer may be showing a copy that is about to go.
     *library.opened.lock().expect("opened item lock") = None;
-    spawn(app, library.inner().clone(), wanted.jobs);
+    spawn(app, library.inner().clone(), wanted.jobs, false);
     Ok(())
+}
+
+/// Claims the removal and saves its list.
+fn begin(library: &Library, wanted: &Wanted) -> Result<(), String> {
+    let extra_kept = wanted.extra_kept;
+    library.removal.begin(|progress| {
+        let restored = progress.restored;
+        let renamed = progress.renamed;
+        *progress = Progress {
+            restored,
+            renamed,
+            ..Progress::default()
+        };
+        progress.totals.extra_kept = extra_kept;
+        progress.expect(&wanted.jobs);
+    })?;
+    // Nothing is removed unless it could be resumed or accounted for.
+    save(library, &wanted.jobs).inspect_err(|_| {
+        library.removal.lock().status = Status::Idle;
+    })
 }
 
 /// Takes skipped copies out of the report to try them again.
 fn take_skipped(library: &Library, ids: Option<Vec<u64>>) -> Result<Vec<Job>, String> {
     refuse_while_checking(library)?;
     let mut progress = library.removal.lock();
-    if progress.status == Status::Removing {
-        return Err("A removal is already running.".into());
+    if matches!(progress.status, Status::Removing | Status::Interrupted) {
+        return Err("A removal is not finished.".into());
     }
     let (again, rest): (Vec<Skipped>, Vec<Skipped>) = std::mem::take(&mut progress.skipped)
         .into_iter()
@@ -605,8 +1189,48 @@ fn take_skipped(library: &Library, ids: Option<Vec<u64>>) -> Result<Vec<Job>, St
         return Err("There is nothing to try again.".into());
     }
     let jobs: Vec<Job> = again.into_iter().map(|skipped| skipped.job).collect();
-    library.removal.begin(&jobs, |_| {})?;
+    let ended = library.removal.lock().status;
+    library.removal.begin(|progress| progress.expect(&jobs))?;
+    if let Err(error) = save(library, &jobs) {
+        let mut progress = library.removal.lock();
+        progress.status = ended;
+        // They are still skipped copies.
+        for job in &jobs {
+            for target in &job.remove {
+                let skipped = Skipped::new(job, target, error.clone());
+                progress.skipped.push(skipped);
+            }
+        }
+        return Err(error);
+    }
     Ok(jobs)
+}
+
+/// Takes up what an interrupted removal had not reached.
+fn take_waiting(library: &Library) -> Result<Vec<Job>, String> {
+    refuse_while_checking(library)?;
+    let mut progress = library.removal.lock();
+    if progress.status != Status::Interrupted {
+        return Err("There is no interrupted removal.".into());
+    }
+    progress.totals.lost = None;
+    progress.run();
+    Ok(std::mem::take(&mut progress.waiting))
+}
+
+/// Ends an interrupted removal: nothing more is removed.
+fn end(library: &Library) -> Result<(), String> {
+    let mut progress = library.removal.lock();
+    if progress.status != Status::Interrupted {
+        return Err("There is no interrupted removal.".into());
+    }
+    progress.not_reached = targets(&progress.waiting).count() as u64;
+    progress.waiting.clear();
+    progress.status = Status::Stopped;
+    progress.took = 0;
+    drop(progress);
+    clear(library);
+    Ok(())
 }
 
 /// Tries skipped copies again, all of them or the ones given. They are checked
@@ -618,7 +1242,45 @@ pub async fn removal_retry(
     library: State<'_, Arc<Library>>,
 ) -> Result<(), String> {
     let jobs = take_skipped(&library, ids)?;
-    spawn(app, library.inner().clone(), jobs);
+    spawn(app, library.inner().clone(), jobs, false);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn removal_resume(
+    app: AppHandle,
+    library: State<'_, Arc<Library>>,
+) -> Result<(), String> {
+    // Files left under other names must be back before they are looked at.
+    restore_names(&app, &library);
+    let jobs = take_waiting(&library)?;
+    *library.opened.lock().expect("opened item lock") = None;
+    spawn(app, library.inner().clone(), jobs, true);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn removal_end(library: State<'_, Arc<Library>>) -> Result<(), String> {
+    end(&library)
+}
+
+/// Closes MStudio, after the copy being removed.
+#[tauri::command]
+pub async fn removal_quit(app: AppHandle, library: State<'_, Arc<Library>>) -> Result<(), String> {
+    let running = {
+        let mut progress = library.removal.lock();
+        let running = progress.status == Status::Removing;
+        if running {
+            progress.quit = true;
+            progress.stop = true;
+        }
+        running
+    };
+    if running {
+        library.removal.changed.notify_all();
+    } else {
+        app.exit(0);
+    }
     Ok(())
 }
 
@@ -641,8 +1303,12 @@ pub async fn removal_stop(library: State<'_, Arc<Library>>) -> Result<(), String
 #[tauri::command]
 pub async fn removal_close(library: State<'_, Arc<Library>>) -> Result<(), String> {
     let mut progress = library.removal.lock();
-    if progress.status != Status::Removing {
-        *progress = Progress::default();
+    if !matches!(progress.status, Status::Removing | Status::Interrupted) {
+        *progress = Progress {
+            restored: progress.restored,
+            renamed: progress.renamed,
+            ..Progress::default()
+        };
     }
     Ok(())
 }
@@ -666,18 +1332,36 @@ pub struct View {
     total: u64,
     done_bytes: u64,
     total_bytes: u64,
-    removed: u64,
-    removed_files: u64,
-    removed_bytes: u64,
-    network: u64,
+    recycled: u64,
+    recycled_files: u64,
+    recycled_bytes: u64,
+    deleted: u64,
+    deleted_files: u64,
+    deleted_bytes: u64,
     extra_kept: u64,
     skipped_count: u64,
     /// The first of them; all are counted and can be retried together.
     skipped: Vec<SkippedView>,
     recent: Vec<Entry>,
+    /// The drive or share that stopped answering, while interrupted.
+    lost: Option<String>,
+    /// While interrupted: what resuming would still do.
+    still: Option<Still>,
+    not_reached: u64,
+    /// Files that got their names back, and those that still wait for them.
+    restored: u64,
+    renamed: u64,
     error: Option<String>,
     /// Milliseconds.
     elapsed: u64,
+}
+
+#[derive(Serialize)]
+pub struct Still {
+    copies: u64,
+    recycle: Tally,
+    removable: Tally,
+    network: Tally,
 }
 
 /// Only this many skipped copies are listed.
@@ -686,20 +1370,35 @@ const LISTED_SKIPS: usize = 200;
 #[tauri::command]
 pub async fn removal_view(library: State<'_, Arc<Library>>) -> Result<View, String> {
     let progress = library.removal.lock();
+    let totals = &progress.totals;
+    let still = (progress.status == Status::Interrupted).then(|| {
+        let preview = preview_of(&Wanted {
+            jobs: progress.waiting.clone(),
+            ..Wanted::default()
+        });
+        Still {
+            copies: preview.copies,
+            recycle: preview.recycle,
+            removable: preview.removable,
+            network: preview.network,
+        }
+    });
     Ok(View {
         status: progress.status,
         paused: progress.paused,
         checking: progress.checking,
         now: progress.now.clone(),
-        done: progress.done,
-        total: progress.total,
-        done_bytes: progress.done_bytes,
-        total_bytes: progress.total_bytes,
-        removed: progress.removed,
-        removed_files: progress.removed_files,
-        removed_bytes: progress.removed_bytes,
-        network: progress.network,
-        extra_kept: progress.extra_kept,
+        done: totals.done,
+        total: totals.total,
+        done_bytes: totals.done_bytes,
+        total_bytes: totals.total_bytes,
+        recycled: totals.recycled,
+        recycled_files: totals.recycled_files,
+        recycled_bytes: totals.recycled_bytes,
+        deleted: totals.deleted,
+        deleted_files: totals.deleted_files,
+        deleted_bytes: totals.deleted_bytes,
+        extra_kept: totals.extra_kept,
         skipped_count: progress.skipped.len() as u64,
         skipped: progress
             .skipped
@@ -712,7 +1411,12 @@ pub async fn removal_view(library: State<'_, Arc<Library>>) -> Result<View, Stri
                 reason: skipped.reason.clone(),
             })
             .collect(),
-        recent: progress.recent.iter().cloned().collect(),
+        recent: totals.recent.iter().cloned().collect(),
+        lost: totals.lost.clone(),
+        still,
+        not_reached: progress.not_reached,
+        restored: progress.restored,
+        renamed: progress.renamed,
         error: progress.error.clone(),
         elapsed: match progress.status {
             Status::Removing => progress

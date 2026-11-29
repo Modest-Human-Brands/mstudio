@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect } from 'vite-plus/test'
 import { flushPromises, mount } from '@vue/test-utils'
-import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { clearMocks, mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks'
 import { createPinia } from 'pinia'
 
 import App from '../App.vue'
@@ -74,6 +74,7 @@ describe('App', () => {
           incomplete: false,
           files: 1,
           version: 1,
+          date: 0,
           cloud: false,
         },
       ],
@@ -112,6 +113,7 @@ describe('App', () => {
       incomplete: false,
       files: 1,
       version: 1,
+      date: 0,
       cloud: false,
     }
     const card = mount(MediaCard, {
@@ -136,6 +138,7 @@ describe('App', () => {
       incomplete: false,
       files: 1,
       version: 1,
+      date: 0,
       cloud: false,
     }
 
@@ -159,6 +162,7 @@ describe('App', () => {
       incomplete: false,
       files: 1204,
       version: 1,
+      date: 0,
       cloud: false,
     }
 
@@ -173,7 +177,7 @@ describe('App', () => {
     expect(rest.text()).toContain('Incomplete stream')
   })
 
-  it('opens playable items in the viewer, and closes it with Escape', async () => {
+  it('opens items in the viewer, and closes it with Escape', async () => {
     const item = {
       source: 1,
       width: null,
@@ -183,6 +187,7 @@ describe('App', () => {
       incomplete: false,
       files: 1,
       version: 1,
+      date: 0,
       cloud: false,
     }
     const photo = { ...item, id: 1, name: 'a.jpg', kind: 'photo' as const, size: 9 }
@@ -221,14 +226,10 @@ describe('App', () => {
     await flushPromises()
 
     const library = useLibraryStore(pinia)
-    library.openViewer(photo.id)
-    await flushPromises()
-    expect(wrapper.find('[role=dialog]').exists()).toBe(false)
-
     library.openViewer(pieces.id)
     await flushPromises()
     const viewer = wrapper.get('[role=dialog]')
-    expect(viewer.text()).toContain('1 / 1')
+    expect(viewer.text()).toContain('2 / 2')
     expect(viewer.text()).toContain('its playlist is missing')
     expect(viewer.text()).toContain('4 pieces in D:Footageleftover')
     expect(commands).toContainEqual(['library_open', { id: 2 }])
@@ -240,7 +241,7 @@ describe('App', () => {
     wrapper.unmount()
   })
 
-  it('lets a card be opened only when it can be played', async () => {
+  it('lets every card be opened', async () => {
     const media = {
       id: 1,
       source: 1,
@@ -254,6 +255,7 @@ describe('App', () => {
       incomplete: false,
       files: 1,
       version: 1,
+      date: 0,
       cloud: false,
     }
     const audio = mount(MediaCard, { props: { media, thumbHeight: 100, thumbnail: null } })
@@ -264,9 +266,120 @@ describe('App', () => {
     const photo = mount(MediaCard, {
       props: { media: { ...media, kind: 'photo' as const }, thumbHeight: 100, thumbnail: null },
     })
-    expect(photo.find('[role=button]').exists()).toBe(false)
-    await photo.trigger('click')
-    expect(photo.emitted('open')).toBeUndefined()
+    await photo.get('[role=button]').trigger('click')
+    expect(photo.emitted('open')).toHaveLength(1)
+  })
+
+  const item = {
+    source: 1,
+    width: null,
+    height: null,
+    duration: null,
+    qualities: [],
+    incomplete: false,
+    files: 1,
+    version: 1,
+    cloud: false,
+  }
+  const snapshot = {
+    sources: [{ ...footage, scanned: true }],
+    media: [
+      { ...item, id: 1, name: 'beach10.jpg', kind: 'photo' as const, size: 30, date: 1 },
+      { ...item, id: 2, name: 'beach2.jpg', kind: 'photo' as const, size: 20, date: 3 },
+      { ...item, id: 3, name: 'show', kind: 'stream' as const, size: 10, date: 2 },
+    ],
+    scanning: [],
+    paused: false,
+    preparing: null,
+  }
+
+  async function renderLibrary(open: () => unknown = () => null) {
+    mockConvertFileSrc('windows')
+    commands.length = 0
+    mockIPC(
+      (command, args) => {
+        commands.push([command, args])
+        if (command === 'library_snapshot') return snapshot
+        return command === 'library_open' ? open() : null
+      },
+      { shouldMockEvents: true },
+    )
+    const pinia = createPinia()
+    void router.push('/')
+    await router.isReady()
+    const wrapper = mount(App, { global: { plugins: [router, pinia] }, attachTo: document.body })
+    await flushPromises()
+    return { wrapper, library: useLibraryStore(pinia) }
+  }
+
+  it('searches, filters and sorts the library, and says when nothing matches', async () => {
+    const { wrapper, library } = await renderLibrary()
+    const names = () => library.shown.map((media) => media.name)
+    const press = async (text: string) => {
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === text)!
+        .trigger('click')
+    }
+
+    expect(names()).toEqual(['beach10.jpg', 'beach2.jpg', 'show'])
+    await press('Sort: Size')
+    await press('Date · newest first')
+    expect(names()).toEqual(['beach2.jpg', 'show', 'beach10.jpg'])
+    await press('Sort: Date')
+    await press('Name · A to Z')
+    expect(names()).toEqual(['beach2.jpg', 'beach10.jpg', 'show'])
+
+    await press('Videos')
+    expect(names()).toEqual(['show'])
+    expect(wrapper.text()).toMatch(/1 of\s+3 items/)
+
+    await press('Audio')
+    expect(wrapper.text()).toContain('No audio in your library.')
+    await press('Clear filter')
+
+    const search = wrapper.get('input[aria-label="Search media"]')
+    await search.setValue('JPG beach1')
+    expect(names()).toEqual(['beach10.jpg'])
+    await search.setValue('sunset')
+    expect(wrapper.text()).toContain('No media matches “sunset”.')
+    await press('Clear search and filter')
+    expect(names()).toHaveLength(3)
+    wrapper.unmount()
+  })
+
+  it('steps through what the grid shows, and opens a file outside the app', async () => {
+    const { wrapper, library } = await renderLibrary(() => ({
+      url: 'item/a.jpg',
+      format: 'JPG',
+      folder: 'D:\\Footage',
+      modified: 0,
+    }))
+    library.sortBy = 'name'
+    library.query = 'beach'
+    library.openViewer(2)
+    await flushPromises()
+    const viewer = wrapper.get('[role=dialog]')
+    expect(viewer.text()).toContain('1 / 2')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await flushPromises()
+    expect(library.viewing?.name).toBe('beach10.jpg')
+
+    // A photo the webview cannot draw is offered to another app.
+    await viewer.get('img[alt="beach10.jpg"]').trigger('error')
+    expect(viewer.text()).toContain('This photo can’t be shown here.')
+
+    for (const text of ['Show in folder', 'Open in default app']) {
+      await viewer
+        .findAll('button')
+        .find((button) => button.text() === text)!
+        .trigger('click')
+    }
+    await flushPromises()
+    expect(commands).toContainEqual(['library_reveal', { id: 1 }])
+    expect(commands).toContainEqual(['library_open_outside', { id: 1 }])
+    wrapper.unmount()
   })
 
   it('asks for the password again when a server refuses it', async () => {
@@ -326,6 +439,7 @@ describe('App', () => {
           incomplete: false,
           files: 1,
           version: 1,
+          date: 0,
           cloud: false,
         },
       ],

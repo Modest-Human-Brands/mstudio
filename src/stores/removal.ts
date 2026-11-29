@@ -11,6 +11,10 @@ export const useRemovalStore = defineStore('removal', () => {
   const error = ref<string | null>(null)
   /** A command is on its way, so it is not sent twice. */
   const busy = ref(false)
+  /** The window was asked to close during a removal. */
+  const closeAsked = ref(false)
+  /** MStudio closes once the copy it is on is done. */
+  const quitting = ref(false)
   /** Recent progress, for the time left. */
   const samples = shallowRef<Sample[]>([])
 
@@ -43,6 +47,7 @@ export const useRemovalStore = defineStore('removal', () => {
       if (!listening) {
         listening = true
         await api.onChange(() => load().catch(report))
+        await api.onCloseAsked(() => (closeAsked.value = true))
       }
       await load()
     } catch (problem) {
@@ -71,7 +76,22 @@ export const useRemovalStore = defineStore('removal', () => {
     error,
     busy,
     samples,
+    closeAsked,
+    quitting,
     open,
+    resume: () => act(api.resume),
+    end: () => act(api.end),
+    keepRemoving: () => (closeAsked.value = false),
+    quit: async () => {
+      quitting.value = true
+      try {
+        await api.quit()
+      } catch (problem) {
+        quitting.value = false
+        closeAsked.value = false
+        report(problem)
+      }
+    },
     review: () =>
       act(async () => {
         preview.value = await api.getPreview()
