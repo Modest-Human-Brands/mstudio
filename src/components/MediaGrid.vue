@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, useTemplateRef, watch } from 'vue'
 import { useElementSize, useScroll } from '@vueuse/core'
 
-import { layout, visible } from '@/library/masonry'
+import { GAP, layout, SIZES, visible } from '@/library/masonry'
 import { thumbnailKey } from '@/library/thumbnailQueue'
 import { useLibraryStore } from '@/stores/library'
 import MediaCard from './MediaCard.vue'
@@ -15,10 +15,24 @@ const viewport = useTemplateRef<HTMLElement>('viewport')
 const { width, height } = useElementSize(viewport)
 const { y } = useScroll(viewport)
 
-const placed = computed(() => layout(library.shown, width.value))
+const placed = computed(() => layout(library.shown, width.value, SIZES[library.thumbSize]))
+// A new size keeps the item at the top of the screen there.
+watch(
+  () => [placed.value, library.thumbSize] as const,
+  async ([, size], [before, oldSize]) => {
+    const top = viewport.value?.scrollTop
+    if (size === oldSize || !top) return
+    // The line may fall in the gap between two cards.
+    const first = visible(before, top, top + GAP)[0]
+    if (!first) return
+    await nextTick()
+    const moved = placed.value.columns.flat().find((box) => box.index === first.index)
+    if (moved && viewport.value) viewport.value.scrollTop = moved.top
+  },
+)
 // A new search, filter or sort starts at the top.
 watch(
-  () => [library.query, library.typeFilter, library.sortBy],
+  () => [library.query, library.category, library.typeFilter, library.sortBy],
   () => {
     if (viewport.value) viewport.value.scrollTop = 0
   },

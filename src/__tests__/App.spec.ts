@@ -348,6 +348,37 @@ describe('App', () => {
     wrapper.unmount()
   })
 
+  it('opens a category from the sidebar, and greys out what is not built', async () => {
+    const { wrapper, library } = await renderLibrary()
+    const entry = (title: string) =>
+      wrapper.findAll('nav button').find((button) => button.attributes('title')?.startsWith(title))!
+
+    for (const title of ['Sequel', 'Series', 'Documents', 'Your tags']) {
+      expect(entry(title).attributes()).toHaveProperty('disabled')
+      expect(entry(title).text()).toContain('Not yet')
+    }
+    library.typeFilter = 'photo'
+    await entry('Videos').trigger('click')
+    expect(library.shown.map((media) => media.name)).toEqual(['show'])
+    expect(entry('Videos').attributes('aria-current')).toBe('page')
+    expect(entry('Library').attributes('aria-current')).toBeUndefined()
+    expect(wrapper.find('[aria-label="Type"]').exists()).toBe(false)
+    expect(wrapper.get('input[aria-label="Search media"]').attributes('placeholder')).toBe(
+      'Search videos',
+    )
+    expect(wrapper.text()).toMatch(/1 video ·/)
+
+    await entry('Music').trigger('click')
+    expect(wrapper.text()).toContain('No tracks in your library.')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Show all media')!
+      .trigger('click')
+    expect(library.category).toBeNull()
+    expect(library.shown).toHaveLength(3)
+    wrapper.unmount()
+  })
+
   it('steps through what the grid shows, and opens a file outside the app', async () => {
     const { wrapper, library } = await renderLibrary(() => ({
       url: 'item/a.jpg',
@@ -469,5 +500,138 @@ describe('App', () => {
       ['library_rescan', { id: 2 }],
       ['library_rescan', { id: null }],
     ])
+  })
+
+  it('tests the path to a source, and removes one only after asking', async () => {
+    commands.length = 0
+    const sources = [
+      { ...footage, scanned: true },
+      { ...footage, id: 2, path: 'E:\\Archive', scanned: true, online: false },
+    ]
+    let tested = false
+    mockIPC(
+      (command, args) => {
+        commands.push([command, args])
+        const test = { latencyMs: 0.24, bytesPerSecond: 480 * 1024 * 1024, at: Date.now() }
+        if (command === 'library_snapshot') {
+          return { sources, media: [], scanning: [], paused: false, preparing: null }
+        }
+        if (command === 'connections_view') {
+          return [
+            { id: 1, kind: 'folder', scannedAt: null, test: tested ? test : null },
+            { id: 2, kind: 'usb', scannedAt: null, test: null },
+          ]
+        }
+        if (command === 'connections_test') {
+          tested = true
+          return test
+        }
+        return command === 'library_locations' ? [] : null
+      },
+      { shouldMockEvents: true },
+    )
+    void router.push('/')
+    await router.isReady()
+    const wrapper = mount(App, { global: { plugins: [router, createPinia()] } })
+    await flushPromises()
+    const click = async (text: string) => {
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === text)!
+        .trigger('click')
+      await flushPromises()
+    }
+
+    await wrapper.get('nav button[title="Connections"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Local folder')
+    expect(wrapper.text()).toContain('Offline · no path')
+    expect(wrapper.text()).toContain('Not tested')
+
+    // Only sources that can be reached are tested.
+    await click('Test all')
+    expect(commands.filter(([name]) => name === 'connections_test')).toEqual([
+      ['connections_test', { id: 1 }],
+    ])
+    expect(wrapper.text()).toContain('480 MB/s')
+    expect(wrapper.text()).toContain('0.2 ms')
+
+    await wrapper.get('button[title="E:\\\\Archive"]').trigger('click')
+    expect(wrapper.get('aside').text()).toContain('This drive is not connected.')
+    await click('Retry')
+    expect(commands).toContainEqual(['library_check_sources', {}])
+
+    await click('Remove from library')
+    expect(wrapper.get('aside').text()).toContain('Your files stay where they are.')
+    expect(commands.some(([name]) => name === 'library_remove_source')).toBe(false)
+    // The sidebar has Remove buttons of its own.
+    const panel = wrapper.get('aside').findAll('button')
+    await panel.find((button) => button.text() === 'Remove')!.trigger('click')
+    await flushPromises()
+    expect(commands).toContainEqual(['library_remove_source', { id: 2 }])
+    expect(wrapper.find('aside').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it('shows each source above the library, and remembers the thumbnail size', async () => {
+    localStorage.clear()
+    mockIPC(
+      (command) => {
+        if (command === 'library_snapshot') {
+          return {
+            sources: [
+              { ...footage, scanned: true },
+              { ...footage, id: 2, path: 'E:\\Archive', scanned: true, online: false },
+            ],
+            media: [
+              {
+                id: 1,
+                source: 1,
+                name: 'a.jpg',
+                kind: 'photo',
+                size: 2048,
+                width: 6000,
+                height: 4000,
+                duration: null,
+                qualities: [],
+                incomplete: false,
+                files: 1,
+                version: 1,
+                date: 0,
+                cloud: false,
+              },
+            ],
+            scanning: [],
+            paused: false,
+            preparing: null,
+          }
+        }
+        if (command === 'connections_view') {
+          const test = { latencyMs: 0.24, bytesPerSecond: 480 * 1024 * 1024, at: 0 }
+          return [{ id: 1, kind: 'folder', scannedAt: null, test }]
+        }
+        return command === 'library_locations' ? [] : null
+      },
+      { shouldMockEvents: true },
+    )
+    const pinia = createPinia()
+    void router.push('/')
+    await router.isReady()
+    const wrapper = mount(App, { global: { plugins: [router, pinia] } })
+    await flushPromises()
+
+    const strip = wrapper.get('section[aria-label="Connections"]')
+    expect(strip.text()).toContain('480 MB/s · 0.2 ms')
+    expect(strip.get('button[title="E:\\\\Archive"]').text()).toContain('Offline')
+
+    await wrapper.get('footer input[type="range"]').setValue('4')
+    await flushPromises()
+    expect(localStorage.getItem('mstudio.thumbnail-size')).toBe('4')
+
+    // A chip opens Connections with its source chosen.
+    await strip.get('button[title="E:\\\\Archive"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('aside').text()).toContain('E:\\Archive')
+    wrapper.unmount()
+    localStorage.clear()
   })
 })

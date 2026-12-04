@@ -1,8 +1,9 @@
 //! Folders and files a scan leaves out. The folder the user chose is never
 //! skipped; these rules apply only to what is inside it.
 
+use std::collections::HashSet;
 use std::fs::Metadata;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use walkdir::{DirEntry, WalkDir};
 
@@ -82,7 +83,21 @@ const PROJECT_FILES: [&str; 8] = [
     "build.gradle.kts",
 ];
 
-/// Personal folders are scanned even if a stray project file is inside them.
+/// What a code project downloads or builds. Left out only where it lies beside
+/// a project file: elsewhere such a name may hold personal media.
+const BUILD_FOLDERS: [&str; 9] = [
+    "target",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "vendor",
+    "venv",
+    "__pycache__",
+    "bower_components",
+];
+
+/// Never treated as projects, even with a stray project file inside them.
 const PERSONAL_FOLDERS: [&str; 7] = [
     "desktop",
     "documents",
@@ -121,7 +136,7 @@ fn is_named_folder(path: &Path) -> bool {
 }
 
 /// A user's own folder often holds a stray project file, so it is never treated
-/// as a project: that would hide everything in it.
+/// as a project: that would hide its folders named like build output.
 fn may_be_project(folder: &Path) -> bool {
     let is_profile = folder
         .parent()
@@ -133,6 +148,15 @@ fn may_be_project(folder: &Path) -> bool {
 /// own listings instead.
 fn is_code_project(path: &Path) -> bool {
     may_be_project(path) && PROJECT_FILES.iter().any(|file| path.join(file).exists())
+}
+
+fn has_build_name(path: &Path) -> bool {
+    BUILD_FOLDERS.contains(&lower_name(path).as_str())
+}
+
+/// For single folders, as `is_code_project` is.
+fn is_build_folder(path: &Path) -> bool {
+    has_build_name(path) && path.parent().is_some_and(is_code_project)
 }
 
 fn has_project_name(entry: &DirEntry) -> bool {
@@ -151,17 +175,18 @@ fn is_left_out(path: &Path, metadata: Option<&Metadata>, is_dir: bool) -> bool {
 
 /// Whether a scan leaves out this file or folder found inside a source.
 pub fn is_skipped(path: &Path, metadata: Option<&Metadata>, is_dir: bool) -> bool {
-    is_left_out(path, metadata, is_dir) || (is_dir && is_code_project(path))
+    is_left_out(path, metadata, is_dir) || (is_dir && is_build_folder(path))
 }
 
 /// Walks a folder, leaving out what a scan skips and never following links. The
 /// folder given is always walked.
 ///
 /// Each folder is listed once. Project files come first in each listing, so a
-/// code project is left before anything else in it is returned. Asking for each
+/// code project is known before its build folders are reached. Asking for each
 /// project file by name would take a request each on a network drive.
 pub struct Walk {
     entries: walkdir::IntoIter,
+    projects: HashSet<PathBuf>,
 }
 
 pub fn walk(root: &Path) -> Walk {
@@ -169,7 +194,10 @@ pub fn walk(root: &Path) -> Walk {
         .follow_links(false)
         .sort_by_key(|entry| !has_project_name(entry))
         .into_iter();
-    Walk { entries }
+    Walk {
+        entries,
+        projects: HashSet::new(),
+    }
 }
 
 impl Iterator for Walk {
@@ -185,17 +213,18 @@ impl Iterator for Walk {
                 return Some(Ok(entry));
             }
             let is_dir = entry.file_type().is_dir();
-            let in_project = entry.depth() > 1
-                && has_project_name(&entry)
-                && entry.path().parent().is_some_and(may_be_project);
-            if in_project {
-                // The first leaves a folder that was just returned; the next
-                // leaves the folder holding it.
-                if is_dir {
-                    self.entries.skip_current_dir();
-                }
-                self.entries.skip_current_dir();
-            } else if is_left_out(entry.path(), entry.metadata().ok().as_ref(), is_dir) {
+            let path = entry.path();
+            if has_project_name(&entry)
+                && let Some(folder) = path.parent().filter(|folder| may_be_project(folder))
+            {
+                self.projects.insert(folder.to_path_buf());
+            }
+            let is_built = is_dir
+                && has_build_name(path)
+                && path
+                    .parent()
+                    .is_some_and(|folder| self.projects.contains(folder));
+            if is_built || is_left_out(path, entry.metadata().ok().as_ref(), is_dir) {
                 if is_dir {
                     self.entries.skip_current_dir();
                 }
@@ -246,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn code_projects_are_skipped_but_personal_folders_are_not() {
+    fn personal_folders_are_never_taken_for_code_projects() {
         let dir = tempfile::tempdir().unwrap();
         for folder in ["website", "Pictures", "Users/sam", "photos"] {
             fs::create_dir_all(dir.path().join(folder)).unwrap();
@@ -262,29 +291,30 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_leaves_out_whole_code_projects_and_nothing_beside_them() {
+    fn a_walk_scans_code_projects_but_not_what_they_build_or_download() {
         let dir = tempfile::tempdir().unwrap();
         for file in [
-            // The chosen folder is walked even with a project file in it.
+            // The chosen folder is a project too.
             "package.json",
             "top.jpg",
-            // Files listed both before and after the project file.
-            "site/a.jpg",
+            "dist/no-1.jpg",
+            // Build folders listed both before and after the project file.
+            "site/Build/no-2.jpg",
             "site/Package.json",
-            "site/z.jpg",
-            "site/deeper/b.jpg",
+            "site/target/no-3.jpg",
+            "site/data/a.jpg",
+            // Not beside a project file, so the name means nothing.
+            "site/data/build/b.jpg",
             // A folder marks this project.
-            "repo/.git/config",
+            "repo/.git/no-4.jpg",
+            "repo/vendor/no-5.jpg",
             "repo/c.jpg",
-            "repo/src/d.jpg",
-            "repo-after/e.jpg",
+            "repo-after/out/d.jpg",
             "Pictures/package.json",
-            "Pictures/f.jpg",
-            "Pictures/.git/g.jpg",
-            ".hidden/h.jpg",
-            "trip/node_modules/i.jpg",
-            "trip/j.jpg",
-            "zoo/k.jpg",
+            "Pictures/dist/e.jpg",
+            ".hidden/no-6.jpg",
+            "trip/node_modules/no-7.jpg",
+            "trip/f.jpg",
         ] {
             let path = dir.path().join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -298,7 +328,16 @@ mod tests {
             .collect();
         found.sort();
 
-        assert_eq!(found, ["e.jpg", "f.jpg", "j.jpg", "k.jpg", "top.jpg"]);
+        assert_eq!(
+            found,
+            [
+                "a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg", "f.jpg", "top.jpg"
+            ]
+        );
+        assert!(covers(dir.path(), &dir.path().join("site/data/build")));
+        assert!(covers(dir.path(), &dir.path().join("Pictures/dist")));
+        assert!(!covers(dir.path(), &dir.path().join("site/target")));
+        assert!(!covers(dir.path(), &dir.path().join("dist")));
     }
 
     #[test]

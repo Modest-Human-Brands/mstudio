@@ -4,6 +4,10 @@ export const GAP = 16
 export const PADDING_X = 12
 export const PADDING_Y = 16
 export const MIN_COLUMN = 160
+/** The narrowest column for each position of the thumbnail size slider. */
+export const SIZES = [100, 130, MIN_COLUMN, 210, 270]
+/** The position the slider starts at. */
+export const DEFAULT_SIZE = SIZES.indexOf(MIN_COLUMN)
 /** Name and details under each thumbnail. */
 export const CAPTION = 40
 
@@ -35,10 +39,10 @@ export function aspect({ width, height, kind }: Sized) {
 }
 
 /** Places each item, in order, in the shortest column. */
-export function layout(items: Sized[], containerWidth: number): Layout {
+export function layout(items: Sized[], containerWidth: number, minColumn = MIN_COLUMN): Layout {
   // The width can be missing before the grid has been measured.
   const usable = Math.max((containerWidth || 0) - PADDING_X * 2, MIN_COLUMN)
-  const count = Math.max(1, Math.floor((usable + GAP) / (MIN_COLUMN + GAP)))
+  const count = Math.max(1, Math.floor((usable + GAP) / (minColumn + GAP)))
   const width = (usable - GAP * (count - 1)) / count
   const columns: Box[][] = Array.from({ length: count }, () => [])
   const bottoms = Array.from({ length: count }, () => PADDING_Y)

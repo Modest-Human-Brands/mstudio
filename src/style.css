@@ -28,6 +28,28 @@ body {
   @apply bg-canvas font-sans text-sm text-body select-none;
 }
 
+/* A slider as in Figma: the part up to the thumb is filled. `--filled` is how far. */
+.slider {
+  appearance: none;
+  height: 16px;
+  background: linear-gradient(
+      to right,
+      var(--color-accent) var(--filled),
+      var(--color-field) var(--filled)
+    )
+    center / 100% 4px no-repeat;
+  border-radius: 2px;
+  cursor: pointer;
+
+  &::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: var(--color-title);
+  }
+}
+
 /* The Video.js player fills its box, in the app's colors. */
 .media-player {
   display: block;

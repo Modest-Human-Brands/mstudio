@@ -3,22 +3,44 @@ import { computed, ref } from 'vue'
 
 import type { Login, Source } from '@/library/api'
 import { formatCount, sourceName } from '@/library/format'
+import type { Category } from '@/library/view'
 import { useLibraryStore } from '@/stores/library'
 import { useRemovalStore } from '@/stores/removal'
 import AppIcon from './AppIcon.vue'
+import type { IconName } from './icons'
 import ServerDialog from './ServerDialog.vue'
+import SidebarItem from './SidebarItem.vue'
 
 const TOOLS = [
   { screen: 'duplicates', title: 'Duplicates', icon: 'duplicates' },
   { screen: 'migration', title: 'Migration', icon: 'server' },
 ] as const
 
+/** In the order of the Figma sidebar. Those without a kind are not built yet. */
+const CATEGORY_ITEMS: { title: string; icon: IconName; kind?: Category }[] = [
+  { title: 'Photos', icon: 'library', kind: 'photo' },
+  { title: 'Videos', icon: 'play', kind: 'video' },
+  { title: 'Sequel', icon: 'sequel' },
+  { title: 'Series', icon: 'series' },
+  { title: 'Music', icon: 'music', kind: 'audio' },
+  { title: 'Audio Story', icon: 'audioStory' },
+  { title: 'Story', icon: 'story' },
+  { title: 'Documents', icon: 'documents' },
+  { title: 'Unsorted', icon: 'unsorted' },
+]
+
+/** Groups that are designed but not built yet. */
+const LATER = [
+  { title: 'Tags', item: 'Your tags', icon: 'hash' },
+  { title: 'Projects', item: 'Your projects', icon: 'folder' },
+] as const
+
 const library = useLibraryStore()
 const removal = useRemovalStore()
 const confirming = ref<number | null>(null)
 const signingIn = ref<Login | null>(null)
-/** In a small window Duplicates needs the room, so only the icons stay. */
-const narrow = computed(() => library.screen === 'duplicates')
+/** In a small window these screens need the room, so only the icons stay. */
+const narrow = computed(() => ['duplicates', 'connections'].includes(library.screen))
 
 function status({ id, scanned, online }: Source) {
   if (!online) return { label: 'Offline', dot: 'bg-error' }
@@ -43,53 +65,73 @@ async function remove(id: number) {
 
 <template>
   <nav
-    class="flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-line p-3"
+    class="relative flex w-60 shrink-0 flex-col gap-4 overflow-y-auto border-r border-line p-3"
     :class="{ 'max-[1100px]:w-14 max-[1100px]:px-2': narrow }"
   >
     <div class="flex shrink-0 flex-col gap-0.5">
-      <button
-        type="button"
-        class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
-        :class="{ 'bg-field': library.screen === 'library' }"
-        :aria-current="library.screen === 'library' ? 'page' : undefined"
-        title="All media"
-        @click="library.screen = 'library'"
-      >
-        <AppIcon name="library" class="size-4 shrink-0" />
-        <span class="grow font-medium" :class="{ 'max-[1100px]:sr-only': narrow }">
-          All media
-        </span>
-        <span class="text-xs text-muted" :class="{ 'max-[1100px]:hidden': narrow }">
-          {{ formatCount(library.media.length) }}
-        </span>
-      </button>
+      <SidebarItem
+        title="Connections"
+        icon="network"
+        :unready="!library.sources.length"
+        :selected="library.screen === 'connections'"
+        :narrow="narrow"
+        @click="library.screen = 'connections'"
+      />
+      <SidebarItem
+        title="Library"
+        icon="library"
+        :meta="formatCount(library.media.length)"
+        :selected="library.screen === 'library' && !library.category"
+        :narrow="narrow"
+        @click="library.browse(null)"
+      />
       <template v-if="library.sources.length">
-        <button
+        <SidebarItem
           v-for="tool in TOOLS"
           :key="tool.screen"
-          type="button"
-          class="flex h-8 cursor-pointer items-center gap-2 rounded-lg pr-3 pl-2 text-left text-title hover:bg-field"
-          :class="{ 'bg-field': library.screen === tool.screen }"
-          :aria-current="library.screen === tool.screen ? 'page' : undefined"
           :title="tool.title"
+          :icon="tool.icon"
+          :selected="library.screen === tool.screen"
+          :narrow="narrow"
           @click="library.screen = tool.screen"
         >
-          <AppIcon :name="tool.icon" class="size-4 shrink-0" />
-          <span class="grow font-medium" :class="{ 'max-[1100px]:sr-only': narrow }">
-            {{ tool.title }}
-          </span>
-          <span
-            v-if="tool.screen === 'duplicates' && removal.view?.status === 'interrupted'"
-            class="text-xs text-warning"
-            :class="{ 'max-[1100px]:hidden': narrow }"
-          >
-            Interrupted
-          </span>
-        </button>
+          <template #meta>
+            <span
+              v-if="tool.screen === 'duplicates' && removal.view?.status === 'interrupted'"
+              class="text-warning"
+            >
+              Interrupted
+            </span>
+          </template>
+        </SidebarItem>
       </template>
     </div>
 
-    <section class="flex flex-col gap-0.5" :class="{ 'max-[1100px]:hidden': narrow }">
+    <section class="flex shrink-0 flex-col gap-0.5" :class="{ 'max-[1100px]:hidden': narrow }">
+      <h2 class="flex h-7 items-center px-2 text-xs font-medium text-muted">Categories</h2>
+      <SidebarItem
+        v-for="item in CATEGORY_ITEMS"
+        :key="item.title"
+        :title="item.title"
+        :icon="item.icon"
+        :unready="!item.kind"
+        :meta="item.kind ? formatCount(library.totals[item.kind].count) : undefined"
+        :selected="!!item.kind && library.screen === 'library' && library.category === item.kind"
+        @click="item.kind && library.browse(item.kind)"
+      />
+    </section>
+
+    <section
+      v-for="group in LATER"
+      :key="group.title"
+      class="flex shrink-0 flex-col gap-0.5"
+      :class="{ 'max-[1100px]:hidden': narrow }"
+    >
+      <h2 class="flex h-7 items-center px-2 text-xs font-medium text-muted">{{ group.title }}</h2>
+      <SidebarItem :title="group.item" :icon="group.icon" unready />
+    </section>
+
+    <section class="flex shrink-0 flex-col gap-0.5" :class="{ 'max-[1100px]:hidden': narrow }">
       <header class="flex h-7 items-center justify-between px-2 text-xs font-medium text-muted">
         <h2 class="grow">Sources</h2>
         <button
@@ -164,6 +206,11 @@ async function remove(id: number) {
           </div>
         </li>
       </ul>
+    </section>
+
+    <section class="flex shrink-0 flex-col gap-0.5" :class="{ 'max-[1100px]:hidden': narrow }">
+      <h2 class="flex h-7 items-center px-2 text-xs font-medium text-muted">Devices</h2>
+      <SidebarItem title="Nearby devices" icon="server" unready />
     </section>
 
     <ServerDialog v-if="signingIn" :login="signingIn" @close="signedIn" />

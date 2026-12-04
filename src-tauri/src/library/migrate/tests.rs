@@ -46,6 +46,7 @@ pub(super) fn library(folder: &Path) -> Library {
         migration: Migration::default(),
         duplicates: Migration::default(),
         removal: removal::Removal::default(),
+        tests: Default::default(),
         opened: Mutex::default(),
         paused_marker: folder.join("paused"),
         thumbnails: folder.join("thumbnails"),

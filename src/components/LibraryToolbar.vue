@@ -3,7 +3,7 @@
 import { computed, ref, useTemplateRef } from 'vue'
 import { onClickOutside, onKeyStroke } from '@vueuse/core'
 
-import { SORTS, TYPE_FILTERS, type SortBy } from '@/library/view'
+import { CATEGORIES, SORTS, TYPE_FILTERS, type SortBy } from '@/library/view'
 import { useLibraryStore } from '@/stores/library'
 import ActionButton from './ActionButton.vue'
 import AppIcon from './AppIcon.vue'
@@ -11,6 +11,9 @@ import AppIcon from './AppIcon.vue'
 const library = useLibraryStore()
 
 const search = useTemplateRef<HTMLInputElement>('search')
+const prompt = computed(() =>
+  library.category ? `Search ${CATEGORIES[library.category].items}` : 'Search media',
+)
 onKeyStroke(['f', 'F'], (event) => {
   // The viewer covers the toolbar.
   if (!(event.ctrlKey || event.metaKey) || library.viewing) return
@@ -41,7 +44,7 @@ function sortBy(value: SortBy) {
         v-model="library.query"
         type="text"
         class="min-w-0 grow bg-transparent text-title outline-none placeholder:text-muted"
-        placeholder="Search media"
+        :placeholder="prompt"
         aria-label="Search media"
         spellcheck="false"
         @keydown.esc.prevent="library.query = ''"
@@ -56,7 +59,9 @@ function sortBy(value: SortBy) {
     </label>
 
     <div class="flex shrink-0 items-center gap-3">
+      <!-- A category screen holds one type already. -->
       <div
+        v-if="!library.category"
         role="group"
         aria-label="Type"
         class="flex gap-0.5 rounded-lg border border-line bg-field p-0.5"

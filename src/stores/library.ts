@@ -1,12 +1,13 @@
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
-import { useTimeoutFn } from '@vueuse/core'
+import { useLocalStorage, useTimeoutFn } from '@vueuse/core'
 
 import * as api from '@/library/api'
+import { DEFAULT_SIZE, SIZES } from '@/library/masonry'
 import { describeScan } from '@/library/scanReport'
 import { createThumbnailQueue } from '@/library/thumbnailQueue'
 import { totals } from '@/library/totals'
-import { filterMedia, sortMedia, type SortBy, type TypeFilter } from '@/library/view'
+import { filterMedia, sortMedia, type Category, type SortBy, type TypeFilter } from '@/library/view'
 
 /**
  * How long to wait before reloading the list during a scan. Large lists take
@@ -22,7 +23,7 @@ export const useLibraryStore = defineStore('library', () => {
   const paused = ref(false)
   const preparing = ref<api.Preparing | null>(null)
   /** What fills the space beside the sidebar. */
-  const screen = ref<'library' | 'duplicates' | 'migration'>('library')
+  const screen = ref<'library' | 'connections' | 'duplicates' | 'migration'>('library')
   /** The source picker, opened over a library that already has sources. */
   const pickerOpen = ref(false)
   /** The user chose "Scan later" on the first screen. */
@@ -44,13 +45,36 @@ export const useLibraryStore = defineStore('library', () => {
     sources.value.find((source) => source.id === preparing.value?.sourceId),
   )
 
+  /** The thumbnail size slider's position, kept for next time. */
+  const savedSize = useLocalStorage('mstudio.thumbnail-size', DEFAULT_SIZE)
+  const thumbSize = computed({
+    // What was saved may be from another version, or damaged.
+    get: () => (SIZES[savedSize.value] ? savedSize.value : DEFAULT_SIZE),
+    set: (value: number) => (savedSize.value = value),
+  })
+
   const query = ref('')
   const typeFilter = ref<TypeFilter>('all')
   const sortBy = ref<SortBy>('size')
+  /** The category chosen in the sidebar, or none for the whole library. */
+  const category = ref<Category | null>(null)
   const sorted = computed(() => sortMedia(media.value, sortBy.value))
   /** What the grid shows, in its order. The viewer steps through the same. */
-  const shown = computed(() => filterMedia(sorted.value, query.value, typeFilter.value))
-  const filtering = computed(() => !!query.value.trim() || typeFilter.value !== 'all')
+  const shown = computed(() =>
+    filterMedia(sorted.value, query.value, category.value ?? typeFilter.value),
+  )
+  /** Whether a search or filter narrows the screen that is open. */
+  const filtering = computed(
+    () => !!query.value.trim() || (!category.value && typeFilter.value !== 'all'),
+  )
+
+  /** Opens the whole library, or one category of it. */
+  function browse(next: Category | null) {
+    screen.value = 'library'
+    if (category.value === next) return
+    category.value = next
+    clearFilters()
+  }
 
   function clearFilters() {
     query.value = ''
@@ -207,7 +231,10 @@ export const useLibraryStore = defineStore('library', () => {
     totals: byType,
     query,
     typeFilter,
+    category,
+    browse,
     sortBy,
+    thumbSize,
     shown,
     filtering,
     clearFilters,

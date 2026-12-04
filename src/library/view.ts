@@ -3,6 +3,15 @@ import type { Media } from './api'
 
 export type TypeFilter = 'all' | 'photo' | 'video' | 'audio'
 export type SortBy = 'size' | 'date' | 'name'
+/** A kind of media shown on a screen of its own. */
+export type Category = Exclude<TypeFilter, 'all'>
+
+/** What each category is called, and what its items are called. */
+export const CATEGORIES: Record<Category, { title: string; items: string; one: string }> = {
+  photo: { title: 'Photos', items: 'photos', one: 'photo' },
+  video: { title: 'Videos', items: 'videos', one: 'video' },
+  audio: { title: 'Music', items: 'tracks', one: 'track' },
+}
 
 export const TYPE_FILTERS: { value: TypeFilter; label: string }[] = [
   { value: 'all', label: 'All' },

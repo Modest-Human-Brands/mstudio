@@ -550,6 +550,19 @@ impl Index {
             .optional()
     }
 
+    /// A source's largest files that are on the drive, largest first.
+    pub fn largest_files(&self, source_id: i64, limit: u32) -> rusqlite::Result<Vec<PathBuf>> {
+        self.conn
+            .prepare_cached(
+                "SELECT path FROM files WHERE source_id = ?1 AND cloud = 0
+                 ORDER BY size DESC LIMIT ?2",
+            )?
+            .query_map(params![source_id, limit], |row| {
+                row.get::<_, String>(0).map(PathBuf::from)
+            })?
+            .collect()
+    }
+
     /// A source's items that can have a thumbnail and are on the drive.
     pub fn local_files(&self, source_id: i64) -> rusqlite::Result<Vec<i64>> {
         self.conn

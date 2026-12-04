@@ -17,7 +17,7 @@ So far you can choose what to scan and browse its photos and videos in one grid.
 - **Offline drives:** a disconnected drive's items stay in the grid, marked **Offline**. When it comes back, it is rescanned. Each local drive is recognised by its own ID, even under another letter.
 - **Thumbnails:** photos and videos, with each video's length and resolution. For cards, USB drives and network storage they are made in the background, so they still show while the drive is away.
 
-Scanning only reads your files: nothing is moved, changed or deleted. Hidden, system and app folders, folder links, game libraries and code projects are skipped, unless you add such a folder directly. Online-only cloud files are listed but not downloaded.
+Scanning only reads your files: nothing is moved, changed or deleted. Hidden, system and app folders, folder links and game libraries are skipped, unless you add such a folder directly. Code projects are scanned, except the folders they download or build, such as `node_modules`, `target` and `dist`. Online-only cloud files are listed but not downloaded.
 
 Videos and HEIC photos are read with the codecs Windows has installed, so they need Windows. HEIC needs Microsoft's HEIF Image Extensions and HEVC Video Extensions. A file Windows cannot read is listed without a thumbnail. Camera RAW files are not listed.
 

@@ -513,18 +513,19 @@ mod tests {
     }
 
     #[test]
-    fn skips_code_projects_unless_chosen_directly() {
+    fn scans_code_projects_but_not_their_build_folders() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a.jpg");
         write(dir.path(), "site/package.json");
-        write(dir.path(), "site/logo.png");
+        write(dir.path(), "site/data/photo.jpg");
+        write(dir.path(), "site/dist/logo.png");
         let (index, id) = setup(dir.path());
         run(&index, id, dir.path(), 1);
-        assert_eq!(names(&index), ["a.jpg"]);
+        assert_eq!(names(&index), ["a.jpg", "photo.jpg"]);
 
-        let site = dir.path().join("site");
-        let (index, id) = setup(&site);
-        run(&index, id, &site, 1);
+        let built = dir.path().join("site").join("dist");
+        let (index, id) = setup(&built);
+        run(&index, id, &built, 1);
 
         assert_eq!(names(&index), ["logo.png"]);
     }

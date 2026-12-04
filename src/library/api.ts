@@ -188,3 +188,41 @@ export async function getThumbnail(id: number) {
 
 export const onScan = (handler: (event: ScanEvent) => void) =>
   listen<ScanEvent>('library://scan', (event) => handler(event.payload))
+
+export type ConnectionKind = 'folder' | 'usb' | 'network'
+
+export interface ConnectionTest {
+  latencyMs: number
+  /** Null if the source had no file on its drive to read. */
+  bytesPerSecond: number | null
+  /** When, in milliseconds. */
+  at: number
+}
+
+/** How a source is reached. */
+export interface Connection {
+  id: number
+  kind: ConnectionKind
+  /** When a scan last finished, in milliseconds. */
+  scannedAt: number | null
+  test: ConnectionTest | null
+}
+
+export interface TestProgress {
+  id: number
+  /** The file being read. */
+  file: string
+  done: number
+  total: number
+}
+
+export const getConnections = () => invoke<Connection[]>('connections_view')
+
+/** Null if it was cancelled. */
+export const testConnection = (id: number) =>
+  invoke<ConnectionTest | null>('connections_test', { id })
+
+export const cancelTest = () => invoke<void>('connections_cancel')
+
+export const onTestProgress = (handler: (progress: TestProgress) => void) =>
+  listen<TestProgress>('connections://test', (event) => handler(event.payload))

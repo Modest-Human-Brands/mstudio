@@ -2,6 +2,7 @@
 //! it chooses among the drives and picked folders listed here, and refers to
 //! files by id.
 
+pub mod connections;
 mod db;
 mod drives;
 mod locations;
@@ -60,6 +61,7 @@ pub struct Library {
     migration: migrate::Migration,
     duplicates: migrate::Migration,
     removal: migrate::removal::Removal,
+    tests: connections::Tests,
     /// The item open in the viewer, the only one whose files are served.
     opened: Mutex<Option<Arc<preview::Opened>>>,
     paused_marker: PathBuf,
@@ -346,6 +348,13 @@ fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// The time now, in milliseconds.
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as i64)
+}
+
 /// Opens the saved index and starts watching its sources.
 pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let data = app.path().app_data_dir()?;
@@ -370,6 +379,7 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         migration: migrate::Migration::default(),
         duplicates: migrate::Migration::default(),
         removal: migrate::removal::Removal::default(),
+        tests: connections::Tests::default(),
         opened: Mutex::default(),
         paused_marker,
         thumbnails,
@@ -472,6 +482,7 @@ fn run_queue(app: &AppHandle, library: &Library) {
                     },
                 );
                 if !outcome.cancelled {
+                    connections::scanned(library, source_id);
                     prepare::enqueue(app, source_id);
                 }
             }
