@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, shallowRef, useTemplateRef } from 'vue'
 import { onKeyStroke } from '@vueuse/core'
+import { Form, useForm } from 'notform'
+import { z } from 'zod'
 
 import * as api from '@/library/api'
 import AppIcon from './AppIcon.vue'
@@ -15,9 +17,12 @@ const emit = defineEmits<{
 
 const step = ref<'server' | 'sign-in' | 'shares'>(props.login ? 'sign-in' : 'server')
 const found = shallowRef<api.Server[] | null>(null)
-const host = ref(props.login?.host ?? '')
-const user = ref(props.login?.user ?? '')
-const password = ref('')
+const nonBlank = z.string().refine((value) => value.trim() !== '')
+const form = useForm({
+  schema: z.object({ host: nonBlank, user: nonBlank, password: z.string() }),
+  initialValues: { host: props.login?.host ?? '', user: props.login?.user ?? '', password: '' },
+})
+const host = computed(() => form.values.host)
 const shares = shallowRef<string[]>([])
 const ticked = ref(new Set<string>())
 const busy = ref(false)
@@ -66,9 +71,10 @@ function go(next: typeof step.value) {
   return focus()
 }
 
-function choose(address: string) {
-  host.value = address.trim()
-  if (host.value) return go('sign-in')
+async function choose(address: string) {
+  form.values.host = address.trim()
+  const checked = await form.validateField('host')
+  if (!checked.issues) return go('sign-in')
 }
 
 async function run(work: () => Promise<void>) {
@@ -85,11 +91,13 @@ async function run(work: () => Promise<void>) {
 
 const signIn = () =>
   run(async () => {
-    const connected = await api.connectServer(host.value, user.value, password.value)
-    password.value = ''
+    if ((await form.validateField('user')).issues) return
+    const { user, password } = form.values
+    const connected = await api.connectServer(host.value, user, password)
+    form.values.password = ''
     // Signing in again only needs the password: its shares are already listed.
     if (props.login) return emit('close')
-    host.value = connected.host
+    form.values.host = connected.host
     shares.value = connected.shares
     ticked.value = new Set()
     await go('shares')
@@ -169,11 +177,11 @@ const row =
             </li>
           </ul>
         </section>
-        <form class="flex flex-col gap-4" @submit.prevent="choose(host)">
+        <Form :form="form" class="flex flex-col gap-4" @submit.prevent="choose(form.values.host)">
           <label class="flex flex-col gap-1">
             <span class="text-xs text-muted">Or type its name or address</span>
             <input
-              v-model="host"
+              v-model="form.values.host"
               name="server"
               :class="field"
               placeholder="nas.local or 192.168.1.10"
@@ -185,14 +193,19 @@ const row =
             <button type="button" :class="quiet" @click="$emit('close')">Cancel</button>
             <button type="submit" :class="primary" :disabled="!host.trim()">Next</button>
           </footer>
-        </form>
+        </Form>
       </template>
 
-      <form v-else-if="step === 'sign-in'" class="flex flex-col gap-4" @submit.prevent="signIn">
+      <Form
+        v-else-if="step === 'sign-in'"
+        :form="form"
+        class="flex flex-col gap-4"
+        @submit.prevent="signIn"
+      >
         <label class="flex flex-col gap-1">
           <span class="text-xs text-muted">User name</span>
           <input
-            v-model="user"
+            v-model="form.values.user"
             name="user"
             :class="field"
             autocomplete="off"
@@ -203,7 +216,7 @@ const row =
         <label class="flex flex-col gap-1">
           <span class="text-xs text-muted">Password</span>
           <input
-            v-model="password"
+            v-model="form.values.password"
             name="password"
             type="password"
             :class="field"
@@ -221,11 +234,11 @@ const row =
           <button type="button" :class="quiet" :disabled="busy" @click="$emit('close')">
             Cancel
           </button>
-          <button type="submit" :class="primary" :disabled="busy || !user.trim()">
+          <button type="submit" :class="primary" :disabled="busy || !form.values.user.trim()">
             {{ busy ? 'Signing in…' : 'Sign in' }}
           </button>
         </footer>
-      </form>
+      </Form>
 
       <template v-else>
         <p v-if="!shares.length" class="text-muted">This account sees no shared folders.</p>
