@@ -2,8 +2,6 @@
 
 ## Rebuild
 
-- [x] Set up the new project and tooling
-- [x] Open the desktop window on Windows
 - [ ] Add the updater signing key and verify a Windows test release
 - [ ] Get the Linux and macOS builds passing in CI
 
